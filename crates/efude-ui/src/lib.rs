@@ -720,10 +720,6 @@ struct PersistedSettings {
     /// Brush of the pen, eraser, blur and smudge tools.
     #[serde(default)]
     tool_brushes: [Option<usize>; 4],
-    /// Version of the preset layout the saved brushes grew from (see
-    /// `PRESET_VERSION`).
-    #[serde(default)]
-    preset_version: u32,
     color: [u8; 4],
     palette: Vec<[u8; 4]>,
     #[serde(default = "default_true")]
@@ -1657,10 +1653,12 @@ impl Default for EfudeApp {
                 }
             })
             .expect("failed to start Efude I/O worker");
+        let brushes = default_presets();
+        let size = brushes[0].size;
         Self {
             language_english: false,
             doc: Document::new(1200, 900),
-            brushes: default_presets(),
+            brushes,
             selected_brush: 0,
             selected_layer: 0,
             editing_mask: false,
@@ -1694,7 +1692,7 @@ impl Default for EfudeApp {
             brush_previews: std::collections::HashMap::new(),
             tools_panel_width: default_panel_width(),
             layers_panel_width: default_panel_width(),
-            size: 4.,
+            size,
             active: Vec::new(),
             raster: efude_brush::engine::StrokeRaster::default(),
             view_scale: 1.0,
@@ -2876,22 +2874,7 @@ impl EfudeApp {
             .and_then(|storage| eframe::get_value::<PersistedSettings>(storage, "settings"))
         {
             if !settings.brushes.is_empty() {
-                // Saved sets from this version are kept exactly as they are
-                // (renamed presets must not bring the originals back).
-                app.brushes = if settings.preset_version < PRESET_VERSION {
-                    migrate_saved_brushes(settings.brushes)
-                } else {
-                    settings.brushes
-                };
-                if settings.preset_version < PRESET_VERSION {
-                    // The presets now come in several columns: saved brushes
-                    // stay as the first, the rest are added.
-                    let presets = default_presets();
-                    if app.brushes.len() < presets.len() {
-                        let have = app.brushes.len();
-                        app.brushes.extend(presets.into_iter().skip(have));
-                    }
-                }
+                app.brushes = settings.brushes;
             }
             app.selected_brush = settings.selected_brush.min(app.brushes.len() - 1);
             app.timelapse_export.ffmpeg = settings.timelapse_ffmpeg;
@@ -2903,9 +2886,7 @@ impl EfudeApp {
             app.secondary_color = settings.secondary_color;
             app.intermediate_mix =
                 finite_clamp(settings.intermediate_mix, 0.0, 1.0, app.intermediate_mix);
-            if !settings.palette.is_empty() {
-                app.palette = settings.palette.into_iter().take(64).collect();
-            }
+            app.palette = settings.palette.into_iter().take(64).collect();
             app.show_tools_panel = settings.show_tools_panel;
             app.show_layers_panel = settings.show_layers_panel;
             if let Some(workspace) = settings.workspace
@@ -3685,8 +3666,11 @@ impl EfudeApp {
     }
     /// Runs recorded or programmatic points through the same stroke engine
     /// as live drawing and returns every dab.
-    fn offline_stroke_dabs(&self, points: &[InkPoint]) -> Vec<InkPoint> {
-        let mut builder = efude_stroke::StrokeBuilder::new(self.stroke_params());
+    fn offline_stroke_dabs(
+        points: &[InkPoint],
+        params: efude_stroke::StrokeParams,
+    ) -> Vec<InkPoint> {
+        let mut builder = efude_stroke::StrokeBuilder::new(params);
         let mut dabs = Vec::new();
         for point in points {
             dabs.extend(builder.push(*point).committed);
@@ -5086,7 +5070,7 @@ impl EfudeApp {
                 self.reset_stroke_buffers();
                 return;
             }
-            // Every stroke is kept (the last 128) so it can be saved as an
+            // The last 128 freehand strokes can be saved as an
             // input log for comparisons and regression tests.
             self.stroke_log.push(&points);
             let tail = builder.finish();
@@ -5110,13 +5094,23 @@ impl EfudeApp {
             self.reset_stroke_buffers();
             return;
         }
-        self.stroke_log.push(&points);
         // Ruler and shape tools preview raw dabs, then render the final
         // stroke here in one pass.
         self.reset_stroke_buffers();
         self.history.rollback_active(&mut self.doc);
         self.rollback_vector_stroke();
-        let spaced = self.offline_stroke_dabs(&points);
+        let mut params = self.stroke_params();
+        if matches!(
+            self.tool,
+            Tool::Line | Tool::EllipseRuler | Tool::PerspectiveRuler | Tool::BezierRuler
+        ) {
+            // The ruler has already constructed the path shown in the preview.
+            params.stabilization_ms = 0.;
+            params.pull_distance = 0.;
+        } else {
+            self.stroke_log.push(&points);
+        }
+        let spaced = Self::offline_stroke_dabs(&points, params);
         self.raster.last_dab = None;
         self.raster.previous_mix_color = [
             self.color[0] as f32 / 255.,
@@ -5248,7 +5242,7 @@ impl EfudeApp {
         if let Some(first) = points.first() {
             self.begin_grain(first.position);
         }
-        let replay = self.offline_stroke_dabs(points);
+        let replay = Self::offline_stroke_dabs(points, self.stroke_params());
         self.raster.previous_mix_color = [
             self.color[0] as f32 / 255.0,
             self.color[1] as f32 / 255.0,
@@ -6331,7 +6325,7 @@ impl EfudeApp {
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     ui.heading(if english { "Start Drawing" } else { "描画を始める" });
-                    ui.label(if english { "Choose a brush preset, set its size in Tool and its color in Color, then drag on the canvas." } else { "ブラシ一覧でプリセットを選び、ツールパネルでサイズ、カラーパネルで色を決めて描きます。" });
+                    ui.label(if english { "Choose a preset in Brush. Adjust Size (px) and Brush opacity (%) in Tool. Open Brush Settings in Brush to adjust pressure and the tip. In Color, choose a foreground color or open Color values to enter a hex code." } else { "ブラシパネルでプリセットを選び、ツールでサイズ（px）とブラシ不透明度（%）を調整します。筆圧や筆先はブラシパネルの「ブラシの詳細設定…」で調整します。カラーで描画色を選び、「色の数値」からカラーコードも入力できます。" });
                     ui.label(if english { "Stabilization and pull-string modes show the input and corrected positions with cyan guides." } else { "手ブレ補正や紐引きを使うと、シアンのガイドで入力位置と補正位置のずれを確認できます。" });
                     ui.label(if english { "Use the Layers panel to add layers, toggle visibility, adjust opacity, lock layers, and edit masks." } else { "レイヤーパネルからレイヤーの追加、表示切替、不透明度、ロック、マスクを操作します。" });
                     ui.label(if english { "Selections limit painting, erasing, and filter operations to the selected area." } else { "選択ツールで範囲を作ると、その範囲に描画や消去、フィルターが適用されます。" });
@@ -6439,7 +6433,6 @@ impl eframe::App for EfudeApp {
                 brushes: self.brushes.clone(),
                 selected_brush: self.selected_brush,
                 tool_brushes: self.tool_brushes,
-                preset_version: PRESET_VERSION,
                 color: self.color,
                 palette: self.palette.clone(),
                 show_tools_panel: self.show_tools_panel,
@@ -6497,29 +6490,16 @@ impl eframe::App for EfudeApp {
     }
 }
 
-/// Bumped when the default preset set grows so saved sets get the new
-/// presets once.
-const PRESET_VERSION: u32 = 2;
-
-/// The preset set a new installation starts with.
 const DEFAULT_PRESETS: &[u8] = include_bytes!("../../../assets/brushes/default.efudebrushes");
 
-/// Presets of a new installation: `assets/brushes/default.efudebrushes`
-/// (a brush set exported from the app), or three columns of the built-in
-/// brushes should it not load.
-/// (Tests use the built-in brushes, so they do not change when the
-/// shipped presets are retuned.)
-pub(crate) fn default_presets() -> Vec<efude_brush::Brush> {
-    if cfg!(test) {
-        return builtin_presets();
-    }
-    efude_brush::set_from_bytes(DEFAULT_PRESETS).unwrap_or_else(|_| builtin_presets())
-}
-
-/// Three columns of the built-in brushes.
-fn builtin_presets() -> Vec<efude_brush::Brush> {
-    let one = efude_brush::defaults();
-    one.iter().chain(&one).chain(&one).cloned().collect()
+pub(crate) fn default_presets() -> Vec<Brush> {
+    static PRESETS: std::sync::OnceLock<Vec<Brush>> = std::sync::OnceLock::new();
+    PRESETS
+        .get_or_init(|| {
+            efude_brush::set_from_bytes(DEFAULT_PRESETS)
+                .expect("the bundled default brush set must load")
+        })
+        .clone()
 }
 
 /// The default preset with the same name (or, failing that, the same kind).
@@ -6534,34 +6514,6 @@ fn default_brush_like(brush: &efude_brush::Brush) -> Option<efude_brush::Brush> 
             })
         })
         .cloned()
-}
-
-/// Brings brushes saved by an older version up to date: the old watercolor
-/// preset (never edited) becomes the new one, and built-in presets added
-/// since are appended.
-fn migrate_saved_brushes(mut brushes: Vec<efude_brush::Brush>) -> Vec<efude_brush::Brush> {
-    let defaults = efude_brush::defaults();
-    for brush in &mut brushes {
-        let old_watercolor = brush.name == "水彩"
-            && matches!(brush.kind, BrushKind::Watercolor)
-            && (brush.mix.blend - 0.18).abs() < 1e-4
-            && (brush.mix.dilution - 0.28).abs() < 1e-4
-            && (brush.mix.persistence - 0.12).abs() < 1e-4
-            && brush.wet_edge == 0.0;
-        if old_watercolor && let Some(new) = defaults.iter().find(|d| d.name == "水彩") {
-            let size = brush.size;
-            let color = brush.color;
-            *brush = new.clone();
-            brush.size = size;
-            brush.color = color;
-        }
-    }
-    for default in defaults {
-        if !brushes.iter().any(|brush| brush.name == default.name) {
-            brushes.push(default);
-        }
-    }
-    brushes
 }
 
 mod balloons;
@@ -6712,6 +6664,8 @@ mod stroke_tests {
 
     fn app(width: u32, height: u32) -> EfudeApp {
         let mut app = EfudeApp::default();
+        app.brushes = efude_brush::defaults();
+        app.size = app.brushes[0].size;
         app.doc = Document::new(width, height);
         app.selected_layer = 0;
         app.tool = Tool::Brush;
@@ -6979,22 +6933,6 @@ mod stroke_tests {
                 "brush {index}: live drawing differs from the final render"
             );
         }
-    }
-
-    #[test]
-    fn saved_brushes_pick_up_new_presets() {
-        let mut old = efude_brush::defaults();
-        old.truncate(8);
-        old[3].mix.blend = 0.18;
-        old[3].mix.dilution = 0.28;
-        old[3].mix.persistence = 0.12;
-        old[3].wet_edge = 0.0;
-        old[3].size = 40.0;
-        let migrated = migrate_saved_brushes(old);
-        assert_eq!(migrated.len(), efude_brush::defaults().len());
-        assert!(migrated[3].wet_edge > 0.0);
-        assert_eq!(migrated[3].size, 40.0);
-        assert_eq!(migrated[8].name, "色混ぜ");
     }
 
     #[test]

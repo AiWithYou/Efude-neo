@@ -46,10 +46,11 @@ impl EfudeApp {
                 .checkbox(&mut guide.visible, self.text("表示", "Visible"))
                 .changed();
             changed |= ui
-                .add(
-                    egui::Slider::new(&mut guide.opacity, 0.0..=1.0)
-                        .text(self.text("不透明度", "Opacity")),
-                )
+                .add(crate::layout::percentage_slider(
+                    &mut guide.opacity,
+                    0.,
+                    self.text("不透明度", "Opacity"),
+                ))
                 .changed();
             changed |= ui
                 .add(
@@ -1681,13 +1682,15 @@ impl EfudeApp {
             },
         );
         brush.size = self.size;
-        ui.add(
-            egui::Slider::new(&mut brush.opacity, 0.01..=1.).text(if english {
-                "Brush Opacity"
+        ui.add(crate::layout::percentage_slider(
+            &mut brush.opacity,
+            1.,
+            if english {
+                "Brush opacity"
             } else {
                 "ブラシ不透明度"
-            }),
-        );
+            },
+        ));
         ui.add(
             egui::Slider::new(&mut brush.spacing, 0.005..=1.).text(if english {
                 "Spacing"
@@ -2724,15 +2727,15 @@ impl EfudeApp {
                     "資料ビュー倍率"
                 },
             ));
-            ui.add(
-                egui::Slider::new(&mut self.reference_opacity, 0.1..=1.).text(
-                    if self.language_english {
-                        "Opacity"
-                    } else {
-                        "表示濃度"
-                    },
-                ),
-            );
+            ui.add(crate::layout::percentage_slider(
+                &mut self.reference_opacity,
+                10.,
+                if self.language_english {
+                    "Opacity"
+                } else {
+                    "表示濃度"
+                },
+            ));
             let size = (self.reference_size * self.reference_zoom)
                 .min(Vec2::splat(ui.available_width().max(1.)));
             if let Some(texture) = &self.reference_image {
@@ -2768,14 +2771,6 @@ impl EfudeApp {
     #[allow(unused_variables)]
     pub(crate) fn brush_io_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let english = self.language_english;
-        ui.label(
-            egui::RichText::new(self.text(
-                "ブラシセット（プリセット一式）: 書き出したファイルを assets/brushes/default.efudebrushes に置くと、それが新しくインストールしたときの初期プリセットになります。",
-                "Brush set (all presets): an exported set placed at assets/brushes/default.efudebrushes becomes the presets of a new installation.",
-            ))
-            .small()
-            .color(crate::layout::MUTED_TEXT),
-        );
         ui.horizontal_wrapped(|ui| {
             if ui
                 .button(self.text("ブラシセットを書き出し…", "Export Brush Set…"))
@@ -2824,14 +2819,12 @@ impl EfudeApp {
             if ui
                 .button(self.text("初期ブラシを追加", "Add Default Brushes"))
                 .on_hover_text(self.text(
-                    "今のブラシはそのままに、初期ブラシを1列（10本）追加します",
-                    "Adds one column of the default brushes, keeping yours",
+                    "今のブラシはそのままに、初期ブラシ10本を追加します",
+                    "Adds the ten starting presets, keeping yours",
                 ))
                 .clicked()
             {
-                let first = crate::default_presets();
-                let column = first.len().min(10);
-                self.brushes.extend(first.into_iter().take(column));
+                self.brushes.extend(crate::default_presets());
                 self.status = self
                     .text("初期ブラシを追加しました", "Default brushes added")
                     .into();

@@ -14,7 +14,7 @@ Use the Windows MSI to install Efude through the setup wizard. The portable ZIP 
 
 1. Launch Efude and use **New** to create a canvas. Set its pixel dimensions and resolution.
    **File → Open** opens Efude documents, PSD files and images alike (it tells them apart by type). A PNG, JPEG, BMP, or GIF opens as a single raster layer and can then be saved as `.efude`.
-2. Select a preset in Brushes. Set its size in Tool and choose a color in Color, then drag on the canvas to draw.
+2. Select a preset in Brush. Set Size and Brush opacity in Tool and choose a color in Color, then drag on the canvas to draw.
 3. Use the layer panel on the right to add raster layers or folders, change visibility and opacity, reorder or lock layers, and edit masks.
    New layers go just above the selected one. Drag a layer by its row to move it: drop it on the upper or lower edge of another row to put it above or below, or on the middle of a folder row to put it inside that folder (on top of its contents). The picture always stacks in the order the panel shows, top row in front.
    **+ Vector Layer** adds a vector layer: its lines are kept as lines. Draw on it with the brush tools or the rulers (the line takes the colour, size, pressure and opacity of the brush). The eraser cuts away the parts of lines it touches, or with **Vector: erase whole lines it touches** in the tool panel removes each line it touches. Move and Transform move and scale the lines themselves (with a selection, the lines mostly inside it), and Delete or Cut erases the selected parts of the lines. Fill, filters, paste, blur, smudge and mesh transform need pixels: use **Rasterize** in the layer's settings to turn it into a raster layer first.
@@ -25,14 +25,15 @@ The in-app Help window describes the current shortcuts. Change tool shortcuts in
 
 ## Brush and canvas controls
 
-- The standard brush set includes pen, pencil, brush, watercolor, airbrush, blur, smudge, and eraser.
-- Brush settings include stabilization, pressure curves, size and opacity dynamics, taper, tip and grain controls, scatter, and wet-mixing parameters (bleed style and wet edge). The watercolor and blender presets drag paint into smooth gradients; the wet edge appears when the pen is lifted.
-- The Color panel also has RGB and HSV sliders, palette swatches and an intermediate color mixed from the foreground and background. The eyedropper can sample the selected layer or a composite, according to its settings.
+- Freehand stabilization and pull distance do not alter a ruler’s constructed path.
+- The ten starting presets are Liner, Grain Pencil, Flat Brush, Wet Watercolor, Airbrush, Edge Blur, Smudge, Eraser, Blender and Pixel Pen. Blur, smudge, eraser and blender samples show the effect on a painted edge.
+- Brush settings include stabilization, pressure curves, size and opacity dynamics, taper, tip and grain controls, scatter, and wet-mixing parameters (bleed style and wet edge). Drag Wet Watercolor or Blender across painted colors to mix them. Enable Wet edge in Wet Watercolor to darken the rim when the pen lifts.
+- In Color, set Color opacity in whole percentages. Open Color values for RGB, HSV or hex entry. Recent colors holds the last 16 colors used for painting. Save swatches in Palette, or open Intermediate Color to mix the foreground and background. The eyedropper can sample the selected layer or a composite, according to its settings.
 - **Transparent** (the checkerboard swatch below the color swatches) paints with transparency: every brush, ruler and the fill tool then erase, in the brush's own shape, softness and texture. Picking any color, from the picker, sliders, palette or eyedropper, turns it off.
 - Transparent parts of the picture show a checkerboard on screen, so a picture with a transparent background is easy to tell apart from white. Turn it off with **Checkerboard Behind Transparency** in the view settings. Exports are not affected: PNG and PSD keep their transparency.
 - The canvas is shown exactly as stored: at 100% one document pixel is one screen pixel (whatever the Windows display scaling), zoomed in the pixels stay sharp squares, and zoomed out the picture is reduced smoothly so thin lines and tones do not break up. The view settings show the zoom in percent with 25–400% and Fit buttons.
 - Zoom with the mouse wheel. Move the view with the pan tool, by holding Space, or by dragging with the middle mouse button, anywhere in the canvas area. Canvas rotation, horizontal or vertical mirroring, grid snapping, symmetry, and the navigator are available from the canvas and tool controls.
-- Tools are on the left tool bar. The **Tool** panel (below the brushes, beside the color panel) shows only the current tool's settings; choosing a tool brings it to the front, as does the "Tool" entry in the menu bar. View, grid, symmetry and sub view settings are under View → View, Grid and Symmetry….
+- Tools are on the left tool bar. The **Tool** panel (below Brush on the left) shows only the current tool's settings; choosing a tool brings it to the front, as does the "Tool" entry in the menu bar. View, grid, symmetry and sub view settings are under View → View, Grid and Symmetry….
 - The pen, eraser, blur and smudge tools each keep their own brush with its own size and settings: switching tools switches brushes, so changes made to the eraser never change the pen. Clicking a preset selects the tool that draws with it. Selection constrains painting, erasing, and supported filters. Transform operations include scaling, rotation, and mesh warp.
 - Tapping a tool shortcut key switches tools. Holding it switches only while it is held, and the previous tool comes back on release.
 - Right-click a brush preset to duplicate, export, or delete it.
@@ -42,12 +43,13 @@ The in-app Help window describes the current shortcuts. Change tool shortcuts in
 - The selection outline is drawn as moving black-and-white dashes. Moving a selection with the move tool carries only the selected pixels: whatever it passes over or lands on stays where it is (the moved pixels are laid on top).
 - Default tool keys are 1 Brush, 2 Rectangle Select, 3 Fill, 4 Eyedropper, 5 Move, 6 Pan, 7 Blur, 8 Smudge, 9 Ellipse Select and E Eraser. Use Q for Lasso, W for Polygon Select, M for Magic Wand, T for Color Range, G for Selection Brush and K for Quick Mask. Y, U, I and O select the line, ellipse, Bézier and perspective rulers. The bracket keys [ and ] decrease and increase brush size.
 - Common shortcuts: Ctrl+A select all, Ctrl+D deselect, Ctrl+Shift+I invert selection, Ctrl+C / Ctrl+X / Ctrl+V copy, cut and paste (also images from other apps), Ctrl+Z undo, Ctrl+Y or Ctrl+Shift+Z redo, Ctrl+S save, Ctrl+Shift+S save as, Ctrl+N new, Ctrl+O open, Ctrl+W close tab, Ctrl+Tab next tab, Ctrl+Shift+Tab previous tab, Ctrl+Shift+N new layer, Ctrl+J duplicate layer.
-- Brush presets are laid out in columns of ten, as many columns as the panel is wide. Each preset is its own brush: rename it from its right-click menu, the **Name** field of Brush Settings, or **Name** in the Tool panel, and set it up as you like. **Export Brush Set…** (brush panel, Import/Export) saves all presets in one `.efudebrushes` file; placed at `assets/brushes/default.efudebrushes` it becomes the presets of a new installation. **Add Default Brushes** adds one column of default brushes and keeps yours; **Restore Default Presets** replaces the presets.
+- Select a preset in Brush, then set Size (px) and Brush opacity (%) in Tool. Rename a preset from its right-click menu or the **Name** field in Brush Settings. **Export Brush Set…** (brush panel, Import/Export) saves all presets in one `.efudebrushes` file; the app embeds `assets/brushes/default.efudebrushes` when built. **Add Default Brushes** adds the ten starting presets and keeps yours; **Restore Default Presets** replaces the presets.
 - **Import Brush Set…** opens a review before changing your brushes. It adds brushes by default, skips identical content, and lets you rename a conflicting brush, keep the existing one, or replace it. Select individual brushes or choose to replace the entire set; check the counts before applying. **Undo last import** restores the previous set while keeping later size and selection changes. If you edited brush content afterward, restoration stops so that edit is preserved.
 - Ctrl and + (on Japanese keyboards also Ctrl and the ";+" key, and the keypad +) zoom the canvas in, Ctrl − zooms out, Ctrl 0 fits it.
-- The initial layout has the layer and brush panels as tabs on the right, with the color and tool panels side by side below them.
+- Input logs keep freehand strokes for replay and comparison. Lines generated by the straight, ellipse, perspective and Bézier rulers are excluded.
+- The initial layout keeps all ten presets above Tool on the left and Color above Layers on the right. Older saved layouts reset to this arrangement once.
 - Grain images paint where they are black and leave white and transparent parts unpainted. **Invert** swaps the two; **Two levels** paints only on the marked parts (grain amount 1).
-- The **Ink Pen** (ペン画) preset changes only its width with pressure; the line keeps full density. Brush sizes go up to 1000 px for high-resolution pages.
+- Use **Pixel Pen** for a hard-edged line without anti-aliasing. Brush sizes go up to 1000 px for high-resolution pages.
 - Each new or opened document gets its own tab above the canvas (an untouched blank canvas is reused). Click a tab to switch, × to close it (you are asked first if it has unsaved changes), + for a new canvas.
 - Delete (or Backspace) clears the selected pixels, or the whole layer when nothing is selected; Enter completes a polygon selection and Esc cancels unfinished polygon or curve points. In paste preview, Enter places the image and Esc cancels. File → New… opens a dialog with size presets.
 - Panels (layers, brushes, color, navigator, canvas size) can be dragged by their tabs to stack, split, or float them. The layout is remembered; View → Reset Layout restores the initial one.
@@ -126,7 +128,7 @@ Windows MSIを使うとセットアップウィザードからインストール
 
 1. Efudeを起動し、「新規」からキャンバスを作成します。ピクセル寸法と解像度を指定します。
    「ファイル → 開く」でEfude形式・PSD・画像のどれでも開けます（種類はファイルから自動で判断します）。PNG、JPEG、BMP、GIFは1枚のラスターレイヤーとして開き、`.efude`形式で保存できます。
-2. ブラシパネルでプリセットを選び、ツールパネルでサイズ、カラーパネルで色を決めて、キャンバス上をドラッグして描きます。
+2. ブラシパネルでプリセットを選び、ツールパネルでサイズとブラシ不透明度、カラーパネルで色を決めて、キャンバス上をドラッグして描きます。
 3. 右のレイヤーパネルからラスターレイヤーやフォルダーを追加し、表示、不透明度、順序、ロック、マスクを操作します。
    新しいレイヤーは選択中のレイヤーのすぐ上に入ります。レイヤーの行をつかんでドラッグすると移動できます。ほかの行の上端・下端に落とすとその上・下へ、フォルダーの行の中ほどに落とすとそのフォルダーの中（中身のいちばん上）に入ります。キャンバスの重なり順は常にパネルの並びと同じで、上の行ほど手前です。
    「＋ベクター」でベクターレイヤーを追加します。描いた線を線のまま持つレイヤーで、ブラシツールや定規で描けます（線にはブラシの色・サイズ・筆圧・不透明度が使われます）。消しゴムは触れた部分だけ線を消し、ツールパネルの「ベクター: 触れた線をまるごと消す」をオンにすると触れた線を1本まるごと消します。移動・変形は線そのものを動かし、拡大縮小します（選択範囲があれば、大半がその中にある線だけ）。Deleteや切り取りは選択範囲内の線の部分を消します。塗りつぶし、フィルター、貼り付け、ぼかし・指先、メッシュ変形は画素が必要なため、レイヤー設定の「ラスタライズ」でラスターレイヤーにしてから使ってください。
@@ -138,15 +140,16 @@ Windows MSIを使うとセットアップウィザードからインストール
 
 ### ブラシとキャンバス
 
-- 標準ブラシはペン、鉛筆、筆、水彩、エアブラシ、ぼかし、指先、消しゴム、色混ぜです。
-- 水彩と色混ぜは、塗った色から別の色へ引きずるとなめらかなグラデーションになります。筆圧が軽いほど少しずつ混ざります。「にじみ方」（ふんわり／ふつう／しっかり）で透明部分への薄まり方が、「にじみ縁」でペンを離したときに縁にたまる色の濃さが変わります。以前の設定を使っている場合は「このブラシを初期設定に戻す」で新しい水彩に戻せます。
+- 定規で指定した経路は、ブラシの手ブレ補正や紐引き距離にかかわらずその位置に描かれます。
+- 初期ブラシは線画ペン・粒子鉛筆・平塗り筆・にじみ水彩・エアブラシ・境界ぼかし・指先伸ばし・消しゴム・色混ぜ・二値ペンの10本です。ぼかし・指先・消しゴム・色混ぜの見本では、下地に筆を通した効果を確認できます。
+- 水彩と色混ぜは、塗った色から別の色へ引きずるとなめらかなグラデーションになります。筆圧が軽いほど少しずつ混ざります。「にじみ方」（ふんわり／ふつう／しっかり）で透明部分への薄まり方が、「にじみ縁」でペンを離したときに縁にたまる色の濃さが変わります。「にじみ水彩」で縁を濃くしたいときは、詳細設定の「にじみ縁」をオンにします。
 - ブラシ設定には手ブレ補正、筆圧カーブ、サイズ・不透明度の入力反応、入り抜き、先端とグレイン、散布、ウェット混色があります。
-- カラーパネルにはRGB・HSVスライダー、パレット、描画色と背景色を混ぜる中間色があります。スポイトの「選択レイヤー」は着色・トーン適用前の元の画素を、「キャンバス」は着色・トーンを反映した表示色を拾います。
+- カラーパネルでは描画色の不透明度を整数の%で指定します。RGB・HSV・カラーコードで指定するときは「色の数値」を開きます。「最近使った色」には描画に使った直近16色が並び、「パレット」には残したい色を登録できます。描画色と背景色を混ぜるときは「中間色」を開きます。スポイトの「選択レイヤー」は着色・トーン適用前の元の画素を、「キャンバス」は着色・トーンを反映した表示色を拾います。
 - 描画色・背景色の下の市松模様の「透明色」をオンにすると透明色で描けます。どのブラシ・定規・塗りつぶしも、そのブラシの形・やわらかさ・質感のまま消す動作になります。色相リング・スライダー・パレット・スポイトで色を選ぶとオフに戻ります。
 - 絵の透明な部分は画面上で市松模様（チェッカー）で表示されるので、背景が透明な絵と白い背景を見分けられます。表示設定の「透明部分を市松模様で表示」でオフにできます。書き出しには影響せず、PNGやPSDは透明のまま保存されます。
 - キャンバスは保存されている画素のまま表示されます。100%では1ピクセルが画面の1ピクセルになり（Windowsの表示スケールに関係なく）、拡大するとピクセルはくっきりした四角のまま、縮小すると細い線やトーンが途切れないようになめらかに縮小されます。表示設定で倍率を％で確認でき、25〜400%と「全体」のボタンがあります。
 - マウスホイールで拡大縮小します。表示位置は、手のひらツール、スペースキーを押しながらのドラッグ、中ボタンのドラッグで移動できます。キャンバスの外側からでも動かせます。キャンバスの回転・反転、グリッド吸着、対称定規、ナビゲーターも利用できます。
-- ツールは左のツールバーにあります。「ツール」パネル（ブラシの下、カラーの隣）には今のツールの設定だけが表示され、ツールを選ぶと前面に出ます（メニュー行の「ツール」からも出せます）。表示・グリッド・対称定規・サブビューの設定は「表示 → 表示・グリッド・対称定規…」にあります。
+- ツールは左のツールバーにあります。「ツール」パネル（左側のブラシの下）には今のツールの設定だけが表示され、ツールを選ぶと前面に出ます（メニュー行の「ツール」からも出せます）。表示・グリッド・対称定規・サブビューの設定は「表示 → 表示・グリッド・対称定規…」にあります。
 - ペン・消しゴム・ぼかし・指先の各ツールは、それぞれ自分のブラシ（サイズと設定を含む）を覚えています。ツールを切り替えるとブラシも切り替わるので、消しゴムの調整がペンに影響することはありません。プリセットをクリックすると、そのブラシで描くツールに切り替わります。選択範囲は描画、消去、対応フィルターの適用範囲を制限します。変形には拡大縮小、回転、メッシュ変形があります。
 - ツールのショートカットキーは、一度押すとそのツールに切り替わります。押し続けている間だけ切り替え、離すと元のツールに戻ることもできます。
 - ブラシプリセットを右クリックすると、複製・書き出し・削除ができます。
@@ -156,12 +159,13 @@ Windows MSIを使うとセットアップウィザードからインストール
 - 選択範囲の境界は白黒の動く破線で表示されます。移動ツールで選択範囲を動かすと、選んだ部分だけが移動し、通り道や移動先にある色は引きずられず、そのまま残ります（移動した部分がその上に重なります）。
 - ツールの既定キーは 1 ブラシ、2 矩形選択、3 塗りつぶし、4 スポイト、5 移動、6 手のひら、7 ぼかし、8 指先、9 楕円選択、E 消しゴムです。Q は投げ縄、W は多角形選択、M は自動選択、T は色域選択、G は選択範囲ペン、K はクイックマスクです。Y・U・I・O で直線・楕円・ベジェ曲線・透視定規を選べます。[ と ] でブラシを細く・太くできます。
 - 一般的なショートカット: Ctrl+A すべてを選択、Ctrl+D 選択解除、Ctrl+Shift+I 選択範囲を反転、Ctrl+C／Ctrl+X／Ctrl+V コピー・切り取り・貼り付け（他のアプリの画像も貼り付け可）、Ctrl+Z 取り消し、Ctrl+Y または Ctrl+Shift+Z やり直し、Ctrl+S 保存、Ctrl+Shift+S 別名で保存、Ctrl+N 新規、Ctrl+O 開く、Ctrl+W タブを閉じる、Ctrl+Tab 次のタブ、Ctrl+Shift+Tab 前のタブ、Ctrl+Shift+N 新規レイヤー、Ctrl+J レイヤーを複製。
-- ブラシプリセットは10個ずつの列で並び、パネルの幅に入るだけ列が増えます。プリセットはそれぞれ独立したブラシです。右クリックメニューの「名前を変更…」、ブラシの詳細設定の「名前」、ツールパネルの「名前」で名前を付け、自由に設定できます。ブラシパネルの「読み書き」にある「ブラシセットを書き出し…」でプリセット一式を `.efudebrushes` ファイルに保存でき、これを `assets/brushes/default.efudebrushes` に置くと新しくインストールしたときの初期プリセットになります。「初期ブラシを追加」は今のブラシを残したまま初期ブラシを1列追加します。「初期プリセットに戻す」はプリセットを置き換えます。
+- ブラシパネルでプリセットを選び、ツールパネルでサイズ（px）とブラシ不透明度（%）を調整します。名前はプリセットの右クリックメニューまたはブラシの詳細設定で変更できます。ブラシパネルの「読み書き」にある「ブラシセットを書き出し…」でプリセット一式を `.efudebrushes` ファイルに保存でき、ビルド時には `assets/brushes/default.efudebrushes` の内容が初期セットとして組み込まれます。「初期ブラシを追加」は今のブラシを残したまま初期ブラシ10本を追加します。「初期プリセットに戻す」はプリセットを置き換えます。
 - 「ブラシセットを読み込み…」では適用前に確認します。初期動作は今のブラシへの追加で、同じ内容は省き、同名で内容が違う場合は別名で追加・今のものを残す・置換から選べます。個別に選ぶかセット全体を置き換えるかを指定し、本数を確認して適用します。「直前の取り込みを戻す」で元のセットに戻せます。後から変えたサイズ・選択は保ちますが、ブラシ内容を編集した場合はその編集を守るため復元を止めます。
 - Ctrl＋＋（日本語キーボードでは Ctrl＋「;+」キー、テンキーの＋も可）で拡大、Ctrl＋−で縮小、Ctrl＋0で全体表示します。
-- 初期配置では、右側にレイヤーとブラシのタブ、その下にカラーとツールのパネルが横に並びます。
+- 入力ログには再生・比較に使うフリーハンドの筆跡を記録します。直線・楕円・パース・ベジェ定規の生成線は対象外です。
+- 初期配置では、左に初期ブラシ10本とツール、右にカラーとレイヤーが上下に並びます。以前保存した配置は初回にこの配置に切り替わります。
 - グレイン画像は、黒い所が塗られ、白と透明の所は塗られません。「反転」で入れ替え、「二値化」で判定のある所だけを塗ります（グレイン量は1になります）。
-- 「ペン画」プリセットは筆圧で太さだけが変わり、線の濃さはいつも一定です。ブラシサイズは高解像度の原稿向けに1000pxまで大きくできます。
+- 「二値ペン」はアンチエイリアスのない、縁がくっきりした線を描けます。ブラシサイズは高解像度の原稿向けに1000pxまで大きくできます。
 - 新しいキャンバスや開いたファイルは、キャンバス上のタブに1つずつ開きます（何も描いていない新規キャンバスはそのまま使われます）。タブをクリックで切り替え、×で閉じます（保存していない変更があれば確認します）。＋で新規キャンバスを作ります。
 - Delete（またはBackspace）キーで選択範囲の中を消去します。選択していないときはレイヤー全体を消去します。Enter で多角形選択を確定し、Esc で入力途中の多角形や曲線の点を取り消します。大きな画像も元の寸法で配置し、確定時に元の解像度で貼り付けます。貼り付けのプレビューでは Enter で確定、Esc で取り消します。「ファイル → 新規…」では用紙サイズを選んで新しいキャンバスを作れます。
 - レイヤー、ブラシ、カラー、ナビゲーター、用紙の各パネルは、タブをドラッグして重ねる・分割する・別ウィンドウにすることができます。配置は保存され、「表示 → レイアウトを初期状態に戻す」で最初の配置に戻せます。

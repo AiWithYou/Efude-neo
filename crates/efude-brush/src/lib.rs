@@ -1119,19 +1119,4 @@ mod grain_tests {
             vec![255; 16]
         );
     }
-
-    /// Writes `assets/brushes/default.efudebrushes`, the preset set a new
-    /// installation starts with: three columns of the built-in brushes.
-    /// Run with `cargo test -p efude-brush -- --ignored write_default_preset_set`
-    /// only to start over; normally the file is exported from the app.
-    #[test]
-    #[ignore]
-    fn write_default_preset_set() {
-        let one = defaults();
-        let three: Vec<Brush> = one.iter().chain(&one).chain(&one).cloned().collect();
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../assets/brushes/default.efudebrushes");
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        save_set(&path, &three).unwrap();
-    }
 }

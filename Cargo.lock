@@ -722,7 +722,7 @@ dependencies = [
 
 [[package]]
 name = "efude"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "efude-brush",
  "efude-canvas",
@@ -736,7 +736,7 @@ dependencies = [
 
 [[package]]
 name = "efude-app"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "eframe",
  "efude-ui",
@@ -747,7 +747,7 @@ dependencies = [
 
 [[package]]
 name = "efude-brush"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "efude-canvas",
  "efude-core",
@@ -762,7 +762,7 @@ dependencies = [
 
 [[package]]
 name = "efude-canvas"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "efude-core",
  "glam",
@@ -773,7 +773,7 @@ dependencies = [
 
 [[package]]
 name = "efude-comic"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "ab_glyph",
  "glam",
@@ -784,14 +784,14 @@ dependencies = [
 
 [[package]]
 name = "efude-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "glam",
 ]
 
 [[package]]
 name = "efude-gpu"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "efude-brush",
  "efude-canvas",
@@ -803,7 +803,7 @@ dependencies = [
 
 [[package]]
 name = "efude-input"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "crossbeam-queue",
  "efude-core",
@@ -815,7 +815,7 @@ dependencies = [
 
 [[package]]
 name = "efude-io"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "efude-canvas",
  "image",
@@ -828,7 +828,7 @@ dependencies = [
 
 [[package]]
 name = "efude-stroke"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "efude-core",
  "glam",
@@ -836,7 +836,7 @@ dependencies = [
 
 [[package]]
 name = "efude-ui"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "eframe",
  "efude-brush",
@@ -2724,9 +2724,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.151"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",

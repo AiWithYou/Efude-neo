@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // SPDX-FileCopyrightText: 2026 Hakoniwa
 //! Brush feel regression test: replays input logs through the real stroke
-//! path with every built-in brush and compares the result with reference
+//! path with every engine default and shipped preset and compares the result with reference
 //! images in `tests/golden/`.
 //!
 //! - Input logs: `tests/golden/logs/*.json` (the format saved by the
@@ -158,13 +158,16 @@ fn background(doc: &mut Document) {
     }
 }
 
-fn render(brush_index: usize, strokes: &[Vec<InkPoint>]) -> Vec<u8> {
+fn render(brush: &Brush, strokes: &[Vec<InkPoint>]) -> Vec<u8> {
     let mut app = EfudeApp::default();
     app.doc = Document::new(CELL_WIDTH, CELL_HEIGHT);
     app.selected_layer = 0;
+    // Starting angle for presets that rotate the paper grain on each stroke.
+    app.grain_seed = 0x539a_21dc_3317_f625;
     app.tool = Tool::Brush;
-    app.selected_brush = brush_index;
-    app.size = app.brushes[brush_index].size;
+    app.brushes = vec![brush.clone()];
+    app.selected_brush = 0;
+    app.size = brush.size;
     app.color = [30, 110, 60, 255];
     background(&mut app.doc);
     for stroke in strokes {
@@ -176,11 +179,10 @@ fn render(brush_index: usize, strokes: &[Vec<InkPoint>]) -> Vec<u8> {
     app.doc.layers[0].pixels.to_dense()
 }
 
-fn sheet(strokes: &[Vec<InkPoint>]) -> image::RgbaImage {
-    let brushes = efude_brush::defaults().len();
-    let mut sheet = image::RgbaImage::new(CELL_WIDTH, CELL_HEIGHT * brushes as u32);
-    for index in 0..brushes {
-        let pixels = render(index, strokes);
+fn sheet(brushes: &[Brush], strokes: &[Vec<InkPoint>]) -> image::RgbaImage {
+    let mut sheet = image::RgbaImage::new(CELL_WIDTH, CELL_HEIGHT * brushes.len() as u32);
+    for (index, brush) in brushes.iter().enumerate() {
+        let pixels = render(brush, strokes);
         let cell = image::RgbaImage::from_raw(CELL_WIDTH, CELL_HEIGHT, pixels).unwrap();
         image::imageops::replace(&mut sheet, &cell, 0, (index as u32 * CELL_HEIGHT) as i64);
     }
@@ -188,7 +190,11 @@ fn sheet(strokes: &[Vec<InkPoint>]) -> image::RgbaImage {
 }
 
 /// Differences between two sheets, per brush row, or `None` if they match.
-fn compare(expected: &image::RgbaImage, actual: &image::RgbaImage) -> Option<String> {
+fn compare(
+    brushes: &[Brush],
+    expected: &image::RgbaImage,
+    actual: &image::RgbaImage,
+) -> Option<String> {
     if expected.dimensions() != actual.dimensions() {
         return Some(format!(
             "size {:?} differs from reference {:?}",
@@ -196,12 +202,9 @@ fn compare(expected: &image::RgbaImage, actual: &image::RgbaImage) -> Option<Str
             expected.dimensions()
         ));
     }
-    let names: Vec<String> = efude_brush::defaults()
-        .into_iter()
-        .map(|b| b.name)
-        .collect();
     let mut report = Vec::new();
-    for (row, name) in names.iter().enumerate() {
+    for (row, brush) in brushes.iter().enumerate() {
+        let name = &brush.name;
         let (mut differing, mut worst) = (0usize, 0u8);
         for y in row as u32 * CELL_HEIGHT..(row as u32 + 1) * CELL_HEIGHT {
             for x in 0..CELL_WIDTH {
@@ -259,6 +262,8 @@ fn golden_brush_strokes_match_reference_images() {
     );
     let out_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/golden-out");
     let mut failures = Vec::new();
+    let mut brushes = efude_brush::defaults();
+    brushes.extend(crate::default_presets());
     for log_path in logs {
         let name = log_path.file_stem().unwrap().to_string_lossy().into_owned();
         let log = efude_input::StrokeLog::load(&log_path).unwrap();
@@ -267,7 +272,7 @@ fn golden_brush_strokes_match_reference_images() {
             .filter(|stroke| !stroke.is_empty())
             .collect();
         fit_to_cell(&mut strokes);
-        let actual = sheet(&strokes);
+        let actual = sheet(&brushes, &strokes);
         let reference_path = dir.join(format!("{name}.png"));
         if blessing() {
             actual.save(&reference_path).unwrap();
@@ -280,7 +285,7 @@ fn golden_brush_strokes_match_reference_images() {
             continue;
         };
         let expected = expected.to_rgba8();
-        if let Some(report) = compare(&expected, &actual) {
+        if let Some(report) = compare(&brushes, &expected, &actual) {
             std::fs::create_dir_all(&out_dir).unwrap();
             actual.save(out_dir.join(format!("{name}.png"))).unwrap();
             difference_map(&expected, &actual)

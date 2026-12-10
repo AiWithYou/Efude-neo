@@ -1077,7 +1077,7 @@ impl EfudeApp {
         let (opacity, blend, id) = (l.opacity, l.blend, l.id);
         let width = ui.available_width();
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().slider_width = (width * 0.33).clamp(45., 140.);
+            ui.spacing_mut().slider_width = (width * 0.70 - 110.).clamp(45., 140.);
             egui::ComboBox::from_id_salt("layer-blend")
                 .width((width * 0.30).clamp(60., 120.))
                 .selected_text(blend_mode_name(l.blend, english))
@@ -1093,13 +1093,11 @@ impl EfudeApp {
                     "合成モード"
                 });
 
-            ui.add(
-                egui::Slider::new(&mut l.opacity, 0.0..=1.).text(if english {
-                    "Opacity"
-                } else {
-                    "不透明度"
-                }),
-            );
+            ui.add(crate::layout::percentage_slider(
+                &mut l.opacity,
+                0.,
+                if english { "Opacity" } else { "不透明度" },
+            ));
         });
         ui.horizontal_wrapped(|ui| {
             ui.add_enabled_ui(l.kind == LayerKind::Raster && !l.is_vector(), |ui| {

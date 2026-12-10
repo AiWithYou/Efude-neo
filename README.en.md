@@ -17,7 +17,7 @@
 
 Efude-neo is a fork of [Efude by 852wa](https://github.com/852wa/Efude), with pressure-sensitive brushes, layer editing and manga tools. We thank the original project's author and contributors.
 
-![Efude-neo with an illustration open on the canvas, alongside brush presets, colour controls and tool settings.](docs/images/screenshot.png)
+![Efude-neo with an illustration open on the canvas, with brush presets and tool settings on the left and colour controls and layers on the right.](docs/images/screenshot.png)
 
 > **Public test.** The app is under active development. Files and settings may change between versions — keep backups of important work.
 
@@ -41,7 +41,7 @@ The original Efude has separate releases. Use the link above to download **Efude
 The interface starts in Japanese. Select **English** from the **ヘルプ (Help)** menu to switch languages.
 
 1. Use **File → New…** (Ctrl+N), choose the canvas dimensions and create the canvas.
-2. Choose a brush in the **Brush** panel, set the colour in **Color** and the size in **Tool**, then draw on the canvas.
+2. Choose one of ten presets, such as Liner or Grain Pencil, in **Brush**. Set the colour in **Color** and the size (px) and brush opacity (%) in **Tool**, then draw on the canvas.
 3. Press **Ctrl+S** to save an `.efude` document. On the first save, choose its location and name.
 4. To share an image, use **File → Export…** and choose PNG or JPEG.
 
@@ -64,7 +64,7 @@ Draw with pressure-sensitive pens, pencils and watercolours, stroke stabilizatio
 
 ## Differences from original Efude
 
-These additions and improvements cover the changes from the original Efude 0.1.0 (`fe7c6f7`) through Efude-neo 0.4.0.
+These additions and improvements cover the changes from the original Efude 0.1.0 (`fe7c6f7`) through Efude-neo 0.5.0.
 
 | Task | What changed in Efude-neo |
 | --- | --- |

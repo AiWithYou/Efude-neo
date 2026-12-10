@@ -230,6 +230,12 @@ pub struct DabGeometry {
     pub max_radius: f32,
 }
 
+// Normalize the Gaussian so the last sample at the dab radius has zero coverage.
+fn airbrush_coverage(distance2: f32, radius: f32) -> f32 {
+    let edge = (-1.0_f32 / 0.55).exp();
+    ((-distance2 / (radius * radius * 0.55)).exp() - edge) / (1.0 - edge)
+}
+
 impl DabGeometry {
     pub fn new(style: DabStyle, dynamics: &Dynamics, p: &InkPoint) -> Self {
         let brush = style.brush;
@@ -1175,7 +1181,7 @@ impl StrokeRaster {
                         .record_pixel(&target.doc.layers[layer], pixel_index * 4 + ch);
                 }
                 let mut coverage = match kind {
-                    BrushKind::Airbrush => (-distance2 / (radius * radius * 0.55)).exp(),
+                    BrushKind::Airbrush => airbrush_coverage(distance2, radius),
                     BrushKind::Blur | BrushKind::Smudge => {
                         (radius + 0.5 - distance2.sqrt()).clamp(0.0, 1.0)
                     }
@@ -1454,7 +1460,7 @@ impl StrokeRaster {
                     return None;
                 }
                 let mut coverage = match kind {
-                    BrushKind::Airbrush => (-distance2 / (g.radius * g.radius * 0.55)).exp(),
+                    BrushKind::Airbrush => airbrush_coverage(distance2, g.radius),
                     BrushKind::Blur | BrushKind::Smudge => {
                         (g.radius + 0.5 - distance2.sqrt()).clamp(0.0, 1.0)
                     }
@@ -2560,6 +2566,52 @@ mod tests {
         (0..64)
             .map(|x| doc.layers[0].pixels.pixel(x, 8)[3])
             .collect()
+    }
+
+    #[test]
+    fn airbrush_fades_to_zero_at_the_radius_when_painting_or_erasing() {
+        let brush = crate::defaults().remove(0);
+        for eraser in [false, true] {
+            let mut doc = Document::new(70, 1);
+            if eraser {
+                for x in 0..70 {
+                    doc.layers[0].pixels.set_pixel(x, 0, [0, 0, 0, 255]);
+                }
+            }
+            let mut history = History::default();
+            history.begin();
+            let style = DabStyle {
+                brush: &brush,
+                kind: BrushKind::Airbrush,
+                eraser,
+                color: [0, 0, 0, 255],
+                size: 64.,
+            };
+            let point = InkPoint::new(32.5, 0.5, 1., 0);
+            let d = dynamics(&brush, &point, None, 1.);
+            let mut raster = StrokeRaster::new([0.; 3], 1., Vec2::ZERO);
+            raster.stamp(
+                &mut DabTarget {
+                    doc: &mut doc,
+                    layer: 0,
+                    selection: None,
+                    history: &mut history,
+                },
+                style,
+                &d,
+                point,
+            );
+            let coverage =
+                |x| doc.layers[0].pixels.pixel(x, 0)[3].abs_diff(if eraser { 255 } else { 0 });
+            assert!(coverage(32) > 245);
+            assert!(coverage(48) > coverage(63));
+            assert!(
+                (1..=8).contains(&coverage(63)),
+                "inner edge {}",
+                coverage(63)
+            );
+            assert_eq!(coverage(64), 0);
+        }
     }
 
     /// Alpha across one hard dab drawn with anti-aliasing `level`.

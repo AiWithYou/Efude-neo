@@ -658,7 +658,8 @@ impl EfudeApp {
         .collapsible(true)
         .resizable(true)
         .default_width(320.0)
-        .default_pos(Pos2::new(ctx.screen_rect().right() - 700.0, 90.0))
+        .pivot(egui::Align2::RIGHT_TOP)
+        .default_pos(ctx.screen_rect().right_top() + Vec2::new(-8.0, 90.0))
         .show(ctx, |ui| {
             ui.add(
                 egui::TextEdit::multiline(&mut b.text)

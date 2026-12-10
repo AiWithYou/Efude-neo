@@ -554,10 +554,11 @@ impl EfudeApp {
                                         ui.text_edit_singleline(name);
                                     }
                                     Step::SetOpacity { value } => {
-                                        ui.add(
-                                            egui::Slider::new(value, 0.0..=1.0)
-                                                .text(t("不透明度", "Opacity")),
-                                        );
+                                        ui.add(crate::layout::percentage_slider(
+                                            value,
+                                            0.,
+                                            t("不透明度", "Opacity"),
+                                        ));
                                     }
                                     Step::SetVisibility { visible } => {
                                         ui.checkbox(visible, t("表示する", "Visible"));

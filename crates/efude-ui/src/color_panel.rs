@@ -4,6 +4,18 @@ use super::*;
 pub(super) fn swatch_color([r, g, b, a]: [u8; 4]) -> Color32 {
     Color32::from_rgba_unmultiplied(r, g, b, a)
 }
+fn color_opacity_slider(ui: &mut egui::Ui, alpha: &mut u8, label: &str) {
+    let mut percent = (u32::from(*alpha) * 100 + 127) / 255;
+    let label = ui.label(label);
+    if ui
+        .add(egui::Slider::new(&mut percent, 0..=100).suffix("%"))
+        .labelled_by(label.id)
+        .changed()
+    {
+        *alpha = ((percent * 255 + 50) / 100) as u8;
+    }
+}
+
 impl EfudeApp {
     pub(crate) fn color_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let color_before = self.color;
@@ -58,35 +70,10 @@ impl EfudeApp {
     }
 
     fn color_ui_contents(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.spacing_mut().slider_width = (ui.available_width() - 158.).clamp(32., 142.);
         self.picker_ui(ui, ctx);
-        ui.add(
-            egui::Slider::new(&mut self.intermediate_mix, 0.0..=1.0).text(
-                if self.language_english {
-                    "Intermediate Color Ratio"
-                } else {
-                    "中間色の割合"
-                },
-            ),
-        );
-        let blend_channel =
-            |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * self.intermediate_mix).round() as u8;
-        let intermediate =
-            std::array::from_fn(|i| blend_channel(self.color[i], self.secondary_color[i]));
-        ui.horizontal(|ui| {
-            ui.label(self.text("中間色", "Intermediate Color"));
-            let response = ui.add(
-                egui::Button::new(if self.language_english {
-                    "Set as Current Color"
-                } else {
-                    "現在色に設定"
-                })
-                .fill(swatch_color(intermediate))
-                .min_size(Vec2::new(96.0, 24.0)),
-            );
-            if response.clicked() {
-                self.color = intermediate;
-            }
-        });
+        ui.separator();
+        ui.label(self.text("パレット", "Palette"));
         ui.horizontal_wrapped(|ui| {
             let mut chosen = None;
             let mut removed = None;
@@ -111,33 +98,62 @@ impl EfudeApp {
             }
             if let Some(i) = chosen {
                 self.color = self.palette[i];
+                self.transparent_color = false;
             }
             if let Some(i) = removed {
                 self.palette.remove(i);
             }
         });
-        if ui
-            .button(self.text("現在色をパレットに追加", "Add Current Color to Palette"))
-            .clicked()
-        {
-            self.palette.push(self.color);
-            if self.palette.len() > 32 {
-                self.palette.remove(0);
-            }
-        }
-        ui.horizontal(|ui| {
-            ui.label(format!(
-                "{}: {}",
-                self.text("パレット", "Palette"),
-                self.palette.len()
-            ));
+        ui.horizontal_wrapped(|ui| {
             if ui
-                .button(self.text("すべて消去", "Clear Palette"))
+                .button(self.text("現在色を追加", "Add current color"))
                 .clicked()
+            {
+                self.palette.push(self.color);
+                if self.palette.len() > 32 {
+                    self.palette.remove(0);
+                }
+            }
+            if !self.palette.is_empty()
+                && ui
+                    .small_button(self.text("すべて消去", "Clear palette"))
+                    .clicked()
             {
                 self.palette.clear();
             }
         });
+        ui.separator();
+        egui::CollapsingHeader::new(self.text("中間色", "Intermediate Color"))
+            .id_salt("intermediate-color")
+            .show(ui, |ui| {
+                let label = self.text("背景色の割合", "Background mix");
+                ui.add(crate::layout::percentage_slider(
+                    &mut self.intermediate_mix,
+                    0.,
+                    label,
+                ));
+                let intermediate = std::array::from_fn(|i| {
+                    let from = f32::from(self.color[i]);
+                    let to = f32::from(self.secondary_color[i]);
+                    (from + (to - from) * self.intermediate_mix).round() as u8
+                });
+                ui.horizontal_wrapped(|ui| {
+                    let (rect, _) =
+                        ui.allocate_exact_size(Vec2::new(28., 18.), egui::Sense::hover());
+                    egui::color_picker::show_color_at(
+                        ui.painter(),
+                        swatch_color(intermediate),
+                        rect,
+                    );
+                    if ui
+                        .button(self.text("描画色に設定", "Set as Current Color"))
+                        .clicked()
+                    {
+                        self.color = intermediate;
+                        self.transparent_color = false;
+                    }
+                });
+            });
     }
 }
 
@@ -339,14 +355,14 @@ impl EfudeApp {
                         ) {
                             color[..3].copy_from_slice(&rgb.to_array()[..3]);
                         }
-                        ui.add(
-                            egui::Slider::new(&mut color[3], 0..=255)
-                                .show_value(false)
-                                .text(if self.language_english {
-                                    "Alpha"
-                                } else {
-                                    "不透明度"
-                                }),
+                        color_opacity_slider(
+                            ui,
+                            &mut color[3],
+                            if self.language_english {
+                                "Opacity"
+                            } else {
+                                "不透明度"
+                            },
                         );
                     },
                 );
@@ -367,50 +383,57 @@ impl EfudeApp {
             }
         });
         self.transparent_color_button(ui);
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.hsv_sliders, false, "RGB");
-            ui.selectable_value(&mut self.hsv_sliders, true, "HSV");
+        let label = self.text("描画色の不透明度", "Color opacity");
+        ui.scope(|ui| {
+            ui.spacing_mut().slider_width = (ui.available_width() - 66.).clamp(44., 220.);
+            color_opacity_slider(ui, &mut self.color[3], label);
         });
-        let mut rgba = self.color;
-        let initial = rgba;
-        if self.hsv_sliders {
-            let mut changed = false;
-            for (v, label) in [(&mut hsv.h, "H"), (&mut hsv.s, "S"), (&mut hsv.v, "V")] {
-                changed |= ui
-                    .add(egui::Slider::new(v, 0.0..=1.0).text(label))
-                    .changed();
-            }
-            if changed {
-                self.set_picker_hsv(hsv.h, hsv.s, hsv.v);
-                rgba = self.color;
-            }
-        } else {
-            for (v, label) in rgba[..3].iter_mut().zip(["R", "G", "B"]) {
-                ui.add(egui::Slider::new(v, 0..=255).text(label));
-            }
+        egui::CollapsingHeader::new(self.text("色の数値", "Color values"))
+            .id_salt("color-values")
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.hsv_sliders, false, "RGB");
+                    ui.selectable_value(&mut self.hsv_sliders, true, "HSV");
+                });
+                if self.hsv_sliders {
+                    let mut changed = false;
+                    for (v, label) in [(&mut hsv.h, "H"), (&mut hsv.s, "S"), (&mut hsv.v, "V")] {
+                        changed |= ui
+                            .add(egui::Slider::new(v, 0.0..=1.0).text(label))
+                            .changed();
+                    }
+                    if changed {
+                        self.set_picker_hsv(hsv.h, hsv.s, hsv.v);
+                    }
+                } else {
+                    for (v, label) in self.color[..3].iter_mut().zip(["R", "G", "B"]) {
+                        ui.add(egui::Slider::new(v, 0..=255).text(label));
+                    }
+                }
+                let [r, g, b, a] = self.color;
+                let id = ui.make_persistent_id("color-hex");
+                if !self.hex_focused {
+                    self.hex_edit = format!("#{r:02X}{g:02X}{b:02X}");
+                }
+                let edit = ui.add(
+                    egui::TextEdit::singleline(&mut self.hex_edit)
+                        .id(id)
+                        .desired_width(90.),
+                );
+                self.hex_focused = edit.has_focus();
+                if edit.lost_focus() {
+                    if let Some([r, g, b]) = parse_hex(&self.hex_edit) {
+                        self.color = [r, g, b, a];
+                        self.transparent_color = false;
+                    }
+                    let [r, g, b, _] = self.color;
+                    self.hex_edit = format!("#{r:02X}{g:02X}{b:02X}");
+                }
+            });
+        if self.recent_colors.is_empty() {
+            return;
         }
-        ui.add(egui::Slider::new(&mut rgba[3], 0..=255).text(self.text("不透明度", "Alpha")));
-        if rgba != initial {
-            self.color = rgba;
-        }
-        let id = ui.make_persistent_id("color-hex");
-        if !self.hex_focused {
-            self.hex_edit = format!("#{:02X}{:02X}{:02X}", rgba[0], rgba[1], rgba[2]);
-        }
-        let edit = ui.add(
-            egui::TextEdit::singleline(&mut self.hex_edit)
-                .id(id)
-                .desired_width(90.),
-        );
-        self.hex_focused = edit.has_focus();
-        if edit.lost_focus() {
-            if let Some([r, g, b]) = parse_hex(&self.hex_edit) {
-                self.color = [r, g, b, rgba[3]];
-                self.transparent_color = false;
-            }
-            let [r, g, b, _] = self.color;
-            self.hex_edit = format!("#{r:02X}{g:02X}{b:02X}");
-        }
+        ui.label(self.text("最近使った色", "Recent colors"));
         ui.horizontal_wrapped(|ui| {
             for &color in &self.recent_colors {
                 if ui

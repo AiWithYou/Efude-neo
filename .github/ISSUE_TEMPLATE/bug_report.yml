@@ -53,7 +53,7 @@ body:
       label: 再現手順 / Steps to reproduce
       placeholder: |
         1. 新規キャンバス（A4・350dpi）を作る / Create a new canvas (A4, 350 dpi)
-        2. 「ペン」で線を描く / Draw with the Pen brush
+        2. 「線画ペン」で線を描く / Draw with the Liner brush
         3. …
     validations:
       required: true

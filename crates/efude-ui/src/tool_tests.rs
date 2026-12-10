@@ -516,6 +516,10 @@ impl Harness {
     }
 
     fn label_rect(&self, label: &str) -> Option<Rect> {
+        self.label_rects(label).next()
+    }
+
+    fn label_rects<'a>(&'a self, label: &'a str) -> impl DoubleEndedIterator<Item = Rect> + 'a {
         fn find(shape: &egui::epaint::Shape, label: &str) -> Option<Rect> {
             match shape {
                 egui::epaint::Shape::Text(text) if text.galley.job.text == label => {
@@ -529,7 +533,7 @@ impl Harness {
         }
         self.shapes
             .iter()
-            .find_map(|shape| find(&shape.shape, label))
+            .filter_map(move |shape| find(&shape.shape, label))
     }
 
     pub(super) fn click_label(&mut self, label: &str) {
@@ -1186,6 +1190,8 @@ fn selection_brush_paints_selection() {
 #[test]
 fn rulers_draw_straight_lines_ellipses_and_curves() {
     let mut h = Harness::new(400, 300);
+    h.app.brushes[0].stabilization = 15;
+    h.app.brushes[0].pull_distance = 40.;
     h.app.size = 6.0;
     h.use_tool(Tool::Line);
     // A wobbly drag still gives a straight line from start to end.
@@ -1210,6 +1216,7 @@ fn rulers_draw_straight_lines_ellipses_and_curves() {
     }
     let painted: u32 = (0..300).map(|y| h.pixel(200, y)[3] as u32).sum();
     assert!(painted > 200, "bezier curve missing");
+    assert!(h.app.stroke_log.strokes.is_empty());
 }
 
 #[test]
@@ -1226,6 +1233,7 @@ fn perspective_ruler_uses_the_vanishing_point() {
         h.pixel(200, 100)[3] > 100,
         "line to vanishing point missing"
     );
+    assert!(h.app.stroke_log.strokes.is_empty());
 }
 
 #[test]
@@ -2737,27 +2745,205 @@ fn delete_all_layers_leaves_one_empty_layer_and_undoes_in_one_step() {
 }
 
 #[test]
-fn the_shipped_presets_load() {
-    let shipped = efude_brush::set_from_bytes(crate::DEFAULT_PRESETS).expect("preset set loads");
-    assert_eq!(shipped.len(), 30);
-    assert!(shipped.iter().all(|brush| !brush.name.is_empty()));
+fn paint_workflow_starts_with_the_shipped_toolkit() {
+    let app = restore_settings(&SettingsStorage::default());
+    let shipped = efude_brush::set_from_bytes(crate::DEFAULT_PRESETS).unwrap();
+    let names = [
+        "線画ペン",
+        "粒子鉛筆",
+        "平塗り筆",
+        "にじみ水彩",
+        "エアブラシ",
+        "境界ぼかし",
+        "指先伸ばし",
+        "消しゴム",
+        "色混ぜ",
+        "二値ペン",
+    ];
+    let english = [
+        "Liner",
+        "Grain Pencil",
+        "Flat Brush",
+        "Wet Watercolor",
+        "Airbrush",
+        "Edge Blur",
+        "Smudge",
+        "Eraser",
+        "Blender",
+        "Pixel Pen",
+    ];
+    assert_eq!(
+        shipped.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(),
+        names
+    );
+    assert_eq!(
+        app.brushes
+            .iter()
+            .map(|b| layout::brush_label(&b.name, true))
+            .collect::<Vec<_>>(),
+        english
+    );
+    assert_eq!(app.size, shipped[0].size);
 }
 
 #[test]
-fn new_installations_get_three_columns_of_presets() {
-    let presets = crate::default_presets();
-    let one = efude_brush::defaults();
-    assert_eq!(presets.len(), one.len() * 3);
-    for (index, brush) in presets.iter().enumerate() {
-        assert_eq!(brush.name, one[index % one.len()].name);
+fn paint_workflow_tool_panel_has_quick_controls_and_one_settings_entry_in_brush() {
+    let mut h = Harness::new(200, 100);
+    h.app.language_english = true;
+    h.app.size = 15.;
+    h.app.brushes[h.app.selected_brush].opacity = 0.4;
+    h.frames(2);
+    assert!(h.label_rect("Size").is_some());
+    assert!(h.label_rect("Brush opacity").is_some());
+    assert!(h.label_rect("40%").is_some());
+    assert!(h.label_rect("15 px").is_some());
+    assert!(h.label_rect("Liner").is_some());
+    assert!(h.label_rect("Rename").is_none());
+    assert_eq!(h.label_rects("Brush Settings…").count(), 1);
+    for brush in &h.app.brushes {
+        let name = layout::brush_label(&brush.name, true);
+        assert!(
+            h.shapes.iter().any(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.job.text == name => {
+                    shape
+                        .clip_rect
+                        .contains_rect(text.galley.rect.translate(text.pos.to_vec2()))
+                }
+                _ => false,
+            }),
+            "preset outside visible area: {name}"
+        );
     }
-    assert_eq!(EfudeApp::default().brushes.len(), presets.len());
+    assert_ne!(
+        h.app.workspace.find_tab(&layout::Pane::Brushes).unwrap().1,
+        h.app.workspace.find_tab(&layout::Pane::Layers).unwrap().1
+    );
+    assert!(h.label_rect("Color opacity").is_some());
+    h.app.language_english = false;
+    h.frames(2);
+    assert!(h.label_rect("ブラシ不透明度").is_some());
+    assert!(h.label_rect("描画色の不透明度").is_some());
+    h.app.language_english = true;
+    h.frames(2);
+    h.click_label("40%");
+    h.frame_with(vec![egui::Event::Text("0".into())]);
+    h.key(egui::Key::Enter, true);
+    h.key(egui::Key::Enter, false);
+    assert_eq!(h.app.brushes[h.app.selected_brush].opacity, 0.01);
+    h.click_label("Brush Settings…");
+    assert!(h.app.show_brush_settings);
+}
+
+#[test]
+fn paint_workflow_preset_columns_fill_wide_panes_and_elide_long_names() {
+    let mut h = Harness::new(200, 100);
+    EfudeApp::install_system_font(&h.ctx);
+    h.app.language_english = true;
+    h.app.workspace = egui_dock::DockState::new(vec![layout::Pane::Brushes, layout::Pane::Canvas]);
+    // Six columns fit the pane, but ten presets fill five columns of two.
+    let name = "A preset name much longer than the available space for its label";
+    h.app.brushes[8].name = name.into();
+    h.frames(3);
+    let last_column = h.label_rect(name).unwrap();
+    assert!(last_column.left() > SCREEN.x * 0.8);
+    let galley = h
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            egui::Shape::Text(text) if text.galley.job.text == name => Some(&text.galley),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(galley.rows.len(), 1);
+    assert!(
+        galley.elided,
+        "galley width {}, wrapping {:?}",
+        galley.size().x,
+        galley.job.wrap
+    );
+    assert_eq!(galley.rows[0].glyphs.last().unwrap().chr, '…');
+}
+
+#[test]
+fn paint_workflow_replaces_the_previous_workspace_when_restoring_settings() {
+    let mut app = EfudeApp::default();
+    app.workspace = egui_dock::DockState::new(vec![
+        layout::Pane::Canvas,
+        layout::Pane::Layers,
+        layout::Pane::Brushes,
+    ]);
+    let mut storage = SettingsStorage::default();
+    eframe::App::save(&mut app, &mut storage);
+    let mut settings: PersistedSettings = eframe::get_value(&storage, "settings").unwrap();
+    settings.layout_version = 2;
+    eframe::set_value(&mut storage, "settings", &settings);
+    let restored = restore_settings(&storage);
+    let expected = layout::default_workspace();
+    for pane in [
+        layout::Pane::Canvas,
+        layout::Pane::Brushes,
+        layout::Pane::Tool,
+        layout::Pane::Color,
+        layout::Pane::Layers,
+    ] {
+        assert_eq!(restored.workspace.find_tab(&pane), expected.find_tab(&pane));
+    }
+}
+
+#[test]
+fn paint_workflow_an_empty_palette_stays_empty_after_restart() {
+    let mut app = EfudeApp::default();
+    app.palette.clear();
+    let mut storage = SettingsStorage::default();
+    eframe::App::save(&mut app, &mut storage);
+    assert!(restore_settings(&storage).palette.is_empty());
+}
+
+#[test]
+fn paint_workflow_color_panel_groups_swatches_and_preserves_alpha_at_rest() {
+    let mut h = Harness::new(200, 100);
+    h.app.language_english = true;
+    h.app.color[3] = 128;
+    h.app.remember_color();
+    h.app.workspace = egui_dock::DockState::new(vec![layout::Pane::Canvas, layout::Pane::Color]);
+    let color = h.app.workspace.find_tab(&layout::Pane::Color).unwrap();
+    h.app.workspace.set_active_tab(color);
+    h.frames(3);
+    assert!(h.label_rect("Color opacity").is_some());
+    assert!(h.label_rect("50%").is_some());
+    assert_eq!(h.app.color[3], 128);
+    assert!(h.label_rect("Color values").is_some());
+    assert!(h.label_rect("HSV").is_none());
+    assert!(h.label_rect("Recent colors").is_some());
+    assert!(h.label_rect("Palette").is_some());
+    assert!(h.label_rect("Intermediate Color").is_some());
+    assert!(h.label_rect("Set as Current Color").is_none());
+    h.app.color[3] = 193;
+    h.frames(2);
+    h.click_label("76%");
+    h.frame_with(vec![egui::Event::Text("50".into())]);
+    h.key(egui::Key::Enter, true);
+    h.key(egui::Key::Enter, false);
+    h.frames(2);
+    assert_eq!(h.app.color[3], 128);
+    h.click_label("50%");
+    h.frame_with(vec![egui::Event::Text("25".into())]);
+    h.key(egui::Key::Enter, true);
+    h.key(egui::Key::Enter, false);
+    assert_eq!(h.app.color[3], 64);
+    h.click_label("Color values");
+    h.frames(12);
+    assert!(h.label_rect("HSV").is_some());
+    h.click_label("Intermediate Color");
+    h.frames(12);
+    h.click_label("Set as Current Color");
+    assert_eq!(h.app.color, [128, 128, 128, 160]);
 }
 
 #[test]
 fn presets_can_be_renamed_one_by_one() {
     let mut h = Harness::new(200, 100);
-    h.app.brush_rename = Some((10, "Gペン".into()));
+    h.app.brush_rename = Some((1, "Gペン".into()));
     h.frames(1);
     // Confirm with Enter.
     h.frame_with(vec![egui::Event::Key {
@@ -2769,8 +2955,8 @@ fn presets_can_be_renamed_one_by_one() {
     }]);
     h.frames(1);
     assert!(h.app.brush_rename.is_none());
-    assert_eq!(h.app.brushes[10].name, "Gペン");
-    assert_eq!(h.app.brushes[0].name, "ペン");
+    assert_eq!(h.app.brushes[1].name, "Gペン");
+    assert_eq!(h.app.brushes[0].name, "線画ペン");
 }
 
 #[test]
@@ -4761,7 +4947,10 @@ fn layer_merge_checks_only_run_for_open_menus() {
 fn swatch_popup_restores_foreground_and_background_rgb() {
     for background in [false, true] {
         let mut h = Harness::new(8, 8);
-        h.app.workspace = egui_dock::DockState::new(vec![layout::Pane::Color]);
+        h.app.workspace =
+            egui_dock::DockState::new(vec![layout::Pane::Canvas, layout::Pane::Color]);
+        let color = h.app.workspace.find_tab(&layout::Pane::Color).unwrap();
+        h.app.workspace.set_active_tab(color);
         h.app.language_english = true;
         h.app.color = [255, 31, 77, 0];
         h.app.secondary_color = [45, 90, 180, 0];
@@ -4774,8 +4963,13 @@ fn swatch_popup_restores_foreground_and_background_rgb() {
                 v(-45., -6.)
             };
         h.click_screen(pos);
-        let label = h.label_rect("Alpha").expect("swatch alpha slider");
-        h.click_screen(label.left_center() - v(h.ctx.style().spacing.item_spacing.x + 1., 0.));
+        assert!(h.label_rect("Opacity").is_some(), "swatch opacity slider");
+        // The popup paints after the matching value in the panel below it.
+        let popup_value = h.label_rects("0%").next_back().unwrap();
+        h.click_screen(popup_value.center());
+        h.frame_with(vec![egui::Event::Text("100".into())]);
+        h.key(egui::Key::Enter, true);
+        h.key(egui::Key::Enter, false);
         if background {
             assert_eq!(h.app.secondary_color, [45, 90, 180, 255]);
             assert_eq!(h.app.color, [255, 31, 77, 0]);

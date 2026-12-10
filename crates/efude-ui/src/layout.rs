@@ -6,7 +6,7 @@
 //! layout, and the one "Reset Layout" restores.
 
 use super::*;
-use egui_dock::{DockArea, DockState, NodeIndex, TabIndex};
+use egui_dock::{DockArea, DockState, NodeIndex};
 use std::hash::{Hash, Hasher};
 
 /// Accent colour of selected tabs, tools and presets.
@@ -17,7 +17,7 @@ const PANEL_DARK: Color32 = Color32::from_rgb(22, 23, 27);
 pub(crate) const MUTED_TEXT: Color32 = Color32::from_rgb(200, 202, 216);
 pub(crate) const CANVAS_BACKGROUND: Color32 = Color32::from_rgb(40, 41, 47);
 const RAIL_WIDTH: f32 = 46.0;
-const PREVIEW_SIZE: [usize; 2] = [192, 44];
+const PREVIEW_SIZE: [usize; 2] = [144, 44];
 
 /// A panel of the workspace.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -69,24 +69,18 @@ impl Pane {
 
 /// Bumped when the default layout changes enough that saved layouts
 /// should be replaced once.
-pub(crate) const LAYOUT_VERSION: u32 = 2;
+pub(crate) const LAYOUT_VERSION: u32 = 3;
 
-/// Initial layout: the canvas, and on the right the layers and brushes as
-/// tabs above, with the colour and the current tool's properties side by
-/// side below.
+/// Brush selection and adjustments flank the canvas opposite color and layers.
 pub(crate) fn default_workspace() -> DockState<Pane> {
-    let mut state = DockState::new(vec![Pane::Canvas]);
+    let mut state = DockState::new(vec![Pane::Brushes]);
     let surface = state.main_surface_mut();
-    let [_, right] =
-        surface.split_right(NodeIndex::root(), 0.68, vec![Pane::Layers, Pane::Brushes]);
-    surface.set_active_tab(right, TabIndex(1));
-    let [_, below] = surface.split_below(right, 0.5, vec![Pane::Color]);
-    surface.split_right(below, 0.5, vec![Pane::Tool]);
+    let [brushes, center] = surface.split_right(NodeIndex::root(), 0.20, vec![Pane::Canvas]);
+    let [_, color] = surface.split_right(center, 0.72, vec![Pane::Color]);
+    surface.split_below(brushes, 0.69, vec![Pane::Tool]);
+    surface.split_below(color, 0.56, vec![Pane::Layers]);
     state
 }
-
-/// Presets in one column of the brush panel (one set of built-in brushes).
-const PRESETS_PER_COLUMN: usize = 10;
 
 /// What the right-click menu of a brush preset asked for.
 #[derive(Clone, Copy)]
@@ -135,9 +129,12 @@ impl egui_dock::TabViewer for PaneViewer<'_> {
                 Pane::History => app.history_panel(ui),
                 Pane::Navigator => app.navigator_ui(ui, ctx),
                 Pane::Tool => {
-                    ui.label(
-                        egui::RichText::new(tool_name(app.tool, app.language_english)).strong(),
-                    );
+                    let title = if brush_tool_slot(app.tool).is_some() {
+                        brush_label(&app.brushes[app.selected_brush].name, app.language_english)
+                    } else {
+                        tool_name(app.tool, app.language_english)
+                    };
+                    ui.add(egui::Label::new(egui::RichText::new(title).strong()).truncate());
                     egui::ScrollArea::vertical()
                         .id_salt("pane_tool")
                         .auto_shrink([false, false])
@@ -298,12 +295,37 @@ pub(super) fn tool_name(tool: Tool, english: bool) -> &'static str {
         )
 }
 
+/// Exposes a normalized value in percent, including direct numeric entry.
+pub(super) fn percentage_slider<'a>(
+    value: &'a mut f32,
+    minimum: f64,
+    label: &str,
+) -> egui::Slider<'a> {
+    egui::Slider::from_get_set(minimum..=100., move |input| {
+        if let Some(percent) = input {
+            *value = (percent / 100.) as f32;
+        }
+        f64::from(*value) * 100.
+    })
+    .suffix("%")
+    .max_decimals(1)
+    .custom_formatter(|percent, _| format!("{percent:.1}").trim_end_matches(".0").to_owned())
+    .text(label)
+}
+
 /// Display name of a built-in brush in the UI language.
 pub(crate) fn brush_label(name: &str, english: bool) -> &str {
     if !english {
         return name;
     }
     match name {
+        "線画ペン" => "Liner",
+        "粒子鉛筆" => "Grain Pencil",
+        "平塗り筆" => "Flat Brush",
+        "にじみ水彩" => "Wet Watercolor",
+        "境界ぼかし" => "Edge Blur",
+        "指先伸ばし" => "Smudge",
+        "二値ペン" => "Pixel Pen",
         "ペン" => "Pen",
         "鉛筆" => "Pencil",
         "筆" => "Brush",
@@ -493,81 +515,36 @@ impl EfudeApp {
         }
     }
 
-    /// Properties of a brush tool: its brushes, size, opacity, the main
-    /// switches and a way into the full settings.
+    /// Quick adjustments for the active preset.
     fn tool_brush_properties(&mut self, ui: &mut egui::Ui) {
         let english = self.language_english;
-        let tool = self.tool;
-        let mut picked = None;
-        let current = brush_label(&self.brushes[self.selected_brush].name, english).to_owned();
-        ui.horizontal(|ui| {
-            egui::ComboBox::from_id_salt("tool-brush")
-                .selected_text(current)
-                .width((ui.available_width() - 60.0).max(80.0))
-                .show_ui(ui, |ui| {
-                    for (index, brush) in self.brushes.iter().enumerate() {
-                        if brush_fits_tool(brush.kind, tool)
-                            && ui
-                                .selectable_label(
-                                    index == self.selected_brush,
-                                    brush_label(&brush.name, english),
-                                )
-                                .clicked()
-                        {
-                            picked = Some(index);
-                        }
-                    }
-                });
-            if ui
-                .small_button(if english { "Rename" } else { "名前" })
-                .on_hover_text(if english {
-                    "Rename this brush"
-                } else {
-                    "このブラシの名前を変更"
-                })
-                .clicked()
-            {
-                let index = self.selected_brush;
-                self.brush_rename = Some((
-                    index,
-                    brush_label(&self.brushes[index].name, english).to_owned(),
-                ));
-            }
-        });
-        if let Some(index) = picked {
-            self.select_brush_preset(index);
-        }
-        ui.separator();
+        ui.spacing_mut().slider_width = (ui.available_width() - 66.).clamp(44., 220.);
+        let size_label = ui.label(if english { "Size" } else { "サイズ" });
         ui.add(
             egui::Slider::new(&mut self.size, 1.0..=MAX_BRUSH_SIZE)
                 .logarithmic(true)
-                .text(if english { "Size" } else { "サイズ" }),
-        );
+                .custom_formatter(|value, decimals| {
+                    egui::emath::format_with_decimals_in_range(value, 0..=*decimals.end())
+                })
+                .suffix(" px"),
+        )
+        .labelled_by(size_label.id);
         let brush = &mut self.brushes[self.selected_brush];
         brush.size = self.size;
-        ui.add(
-            egui::Slider::new(&mut brush.opacity, 0.01..=1.0).text(if english {
-                "Opacity"
-            } else {
-                "不透明度"
-            }),
-        );
-        ui.add(
-            egui::Slider::new(&mut brush.stabilization, 0..=15).text(if english {
-                "Stabilization"
-            } else {
-                "手ブレ補正"
-            }),
-        );
-        ui.separator();
-        self.brush_feel_toggles(ui);
-        ui.add_space(4.0);
-        if ui
-            .button(self.text("ブラシの詳細設定…", "Brush Settings…"))
-            .clicked()
-        {
-            self.show_brush_settings = true;
-        }
+        let opacity_label = ui.label(if english {
+            "Brush opacity"
+        } else {
+            "ブラシ不透明度"
+        });
+        ui.add(percentage_slider(&mut brush.opacity, 1., ""))
+            .labelled_by(opacity_label.id);
+        let stabilization_label = ui.label(if english {
+            "Stabilization"
+        } else {
+            "手ブレ補正"
+        });
+        ui.add(egui::Slider::new(&mut brush.stabilization, 0..=15))
+            .labelled_by(stabilization_label.id);
     }
 
     /// View, grid, symmetry and sub view settings (from the View menu).
@@ -958,15 +935,20 @@ impl EfudeApp {
     }
 
     pub(crate) fn brush_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.add(
-            egui::TextEdit::singleline(&mut self.brush_search).hint_text(
-                if self.language_english {
-                    "Search brushes"
-                } else {
-                    "ブラシを検索"
-                },
-            ),
-        );
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .button(self.text("ブラシの詳細設定…", "Brush Settings…"))
+                .clicked()
+            {
+                self.show_brush_settings = true;
+            }
+            let hint = self.text("ブラシを検索", "Search brushes");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.brush_search)
+                    .desired_width((ui.available_width() - 12.).clamp(64., 220.))
+                    .hint_text(hint),
+            );
+        });
         ui.horizontal_wrapped(|ui| {
             for (index, (ja, en)) in [
                 ("すべて", "All"),
@@ -989,16 +971,7 @@ impl EfudeApp {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 self.brush_presets_ui(ui, ctx);
-                ui.add_space(8.0);
-                if ui
-                    .add(
-                        egui::Button::new(self.text("ブラシの詳細設定…", "Brush Settings…"))
-                            .min_size(Vec2::new(ui.available_width(), 28.0)),
-                    )
-                    .clicked()
-                {
-                    self.show_brush_settings = !self.show_brush_settings;
-                }
+                ui.add_space(4.0);
                 egui::CollapsingHeader::new(self.text(
                     "読み書き・入力ログ・比較",
                     "Import, Export, Input Logs and Comparison",
@@ -1031,18 +1004,22 @@ impl EfudeApp {
             .collect();
         let count = indices.len();
         let spacing = 8.0;
-        // Columns of (up to) ten presets, as many as fit side by side.
-        let fit = ((ui.available_width() + spacing) / (170.0 + spacing))
+        if count == 0 {
+            ui.label(self.text("一致するブラシがありません", "No matching brushes"));
+            return;
+        }
+        let fit = ((ui.available_width() + spacing) / (174.0 + spacing))
             .floor()
             .clamp(1.0, 6.0) as usize;
-        let columns = fit.min(count.div_ceil(PRESETS_PER_COLUMN)).max(1);
-        let rows = count.div_ceil(columns.max(1));
+        let rows = count.div_ceil(fit);
+        let columns = count.div_ceil(rows);
         let width = (ui.available_width() - spacing * (columns - 1) as f32) / columns as f32;
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = spacing;
             for column in 0..columns {
                 ui.vertical(|ui| {
                     ui.set_width(width);
+                    ui.spacing_mut().item_spacing.y = 2.;
                     for row in 0..rows {
                         let index = column * rows + row;
                         if index < count {
@@ -1067,8 +1044,9 @@ impl EfudeApp {
         action: &mut Option<PresetAction>,
     ) {
         let english = self.language_english;
-        let row_height = 40.0;
-        let preview_width = (width * 0.45).clamp(60.0, 116.0);
+        let row_height = 32.0;
+        let max_preview_width = (row_height - 2.) * PREVIEW_SIZE[0] as f32 / PREVIEW_SIZE[1] as f32;
+        let preview_width = (width * 0.37).clamp(36.0, max_preview_width);
         let texture = self.brush_preview(index, ctx);
         let (rect, response) =
             ui.allocate_exact_size(Vec2::new(width, row_height), egui::Sense::click());
@@ -1085,9 +1063,10 @@ impl EfudeApp {
         } else if response.hovered() {
             painter.rect_filled(rect, 8.0, Color32::from_rgb(40, 41, 50));
         }
+        let preview_height = preview_width * PREVIEW_SIZE[1] as f32 / PREVIEW_SIZE[0] as f32;
         let preview = Rect::from_min_size(
-            rect.min + Vec2::new(8.0, 4.0),
-            Vec2::new(preview_width, row_height - 8.0),
+            Pos2::new(rect.left() + 8., rect.center().y - preview_height / 2.),
+            Vec2::new(preview_width, preview_height),
         );
         painter.image(
             texture,
@@ -1095,17 +1074,26 @@ impl EfudeApp {
             Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
             Color32::WHITE,
         );
-        painter.text(
-            Pos2::new(preview.right() + 14.0, rect.center().y),
-            egui::Align2::LEFT_CENTER,
-            brush_label(&self.brushes[index].name, english),
-            egui::FontId::proportional(14.0),
-            if selected {
-                Color32::WHITE
-            } else {
-                Color32::from_rgb(226, 226, 236)
-            },
+        let name = brush_label(&self.brushes[index].name, english);
+        let text_x = preview.right() + 8.;
+        let color = if selected {
+            Color32::WHITE
+        } else {
+            Color32::from_rgb(226, 226, 236)
+        };
+        let mut job = egui::text::LayoutJob::simple_singleline(
+            name.to_owned(),
+            egui::FontId::proportional(14.),
+            color,
         );
+        job.wrap =
+            egui::text::TextWrapping::truncate_at_width((rect.right() - 4. - text_x).max(0.));
+        let galley = painter.layout_job(job);
+        let pos = Pos2::new(text_x, rect.center().y - galley.size().y * 0.5);
+        painter
+            .with_clip_rect(painter.clip_rect().intersect(rect))
+            .galley(pos, galley, color);
+        let response = response.on_hover_text(name);
         if response.clicked() {
             self.select_brush_preset(index);
         }
@@ -1485,41 +1473,38 @@ fn brush_signature(brush: &Brush) -> u64 {
 
 /// Paints an S-shaped sample stroke with pressure rising and falling, the
 /// way the brush would paint it. Brushes that only act on existing paint
-/// (eraser, blur, smudge, blender) get two colour bands to work on.
+/// (eraser, blur, smudge, blender) cross a two-color swatch and carry its edge onto clear paper.
 fn render_brush_preview(brush: &Brush) -> Vec<u8> {
     use efude_brush::engine::{self, DabStyle, DabTarget, StrokeRaster};
     let [width, height] = PREVIEW_SIZE;
     let mut doc = Document::new(width as u32, height as u32);
+    let blender = brush.mix.blend > 0.0 && (brush.mix.dilution >= 0.7 || brush.mix.charge == 0.);
     let acts_on_paint = matches!(
         brush.kind,
         BrushKind::Eraser | BrushKind::Blur | BrushKind::Smudge
-    ) || (brush.mix.dilution >= 0.7 && brush.mix.blend > 0.0);
+    ) || blender;
     if acts_on_paint {
-        for y in 0..height as u32 {
-            for x in 0..width as u32 {
-                // Blur needs hard edges to soften; the others two bands.
-                let left = if matches!(brush.kind, BrushKind::Blur) {
-                    (x / 8) % 2 == 0
+        for y in 4..height - 4 {
+            for x in width / 8..width * 3 / 4 {
+                let color = if x < width / 2 {
+                    [173, 106, 117, 255]
                 } else {
-                    x < width as u32 / 2
+                    [83, 120, 161, 255]
                 };
-                let band = if left {
-                    [146, 95, 110, 255]
-                } else {
-                    [87, 110, 151, 255]
-                };
-                if (8..height as u32 - 8).contains(&y) {
-                    doc.layers[0].pixels.set_pixel(x, y, band);
-                }
+                doc.layers[0].pixels.set_pixel(x as u32, y as u32, color);
             }
         }
     }
-    let diameter = (brush.size * 0.55).clamp(5.0, 22.0);
+    let diameter = if acts_on_paint {
+        brush.size.clamp(16., 32.)
+    } else {
+        (brush.size * 0.55).clamp(5., 22.)
+    };
     let style = DabStyle {
         brush,
         kind: brush.kind,
         eraser: matches!(brush.kind, BrushKind::Eraser),
-        color: [226, 226, 240, 255],
+        color: [232, 232, 232, 255],
         size: diameter,
     };
     let mut history = History::default();
@@ -1530,8 +1515,17 @@ fn render_brush_preview(brush: &Brush) -> Vec<u8> {
     let steps = ((x1 - x0) / step).ceil() as usize;
     for i in 0..=steps {
         let t = i as f32 / steps as f32;
-        let x = x0 + (x1 - x0) * t;
-        let y = height as f32 * 0.5 - (t * std::f32::consts::TAU).sin() * (height as f32 * 0.18);
+        let wave = (t * std::f32::consts::TAU).sin();
+        // Work the blender back and forth across the seam. The smudge sample
+        // instead continues in one direction off the swatch, pulling a tail.
+        let (x, y) = if blender {
+            (
+                width as f32 * (0.5 - 0.18 * (t * 3. * std::f32::consts::PI).cos()),
+                height as f32 * (0.22 + 0.56 * t),
+            )
+        } else {
+            (x0 + (x1 - x0) * t, height as f32 * (0.5 - wave * 0.18))
+        };
         let pressure = brush.map_pressure((t * std::f32::consts::PI).sin().max(0.0).powf(0.8));
         let point = InkPoint::new(x, y, pressure, (i * 4) as u64);
         let dynamics = engine::dynamics(brush, &point, raster.last_dab, 1.0);
@@ -1552,4 +1546,52 @@ fn render_brush_preview(brush: &Brush) -> Vec<u8> {
     };
     raster.finish_stroke(&mut target, brush);
     doc.layers[0].pixels.to_dense()
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::*;
+
+    #[test]
+    fn paint_workflow_samples_show_each_brush_on_a_quiet_ground() {
+        let mut effects: Vec<Vec<u8>> = Vec::new();
+        for brush in crate::default_presets() {
+            let pixels = render_brush_preview(&brush);
+            assert!(pixels.chunks_exact(4).any(|p| p[3] > 32), "{}", brush.name);
+            let mut dry = brush.clone();
+            dry.opacity = 0.;
+            let ground = render_brush_preview(&dry);
+            if matches!(
+                brush.name.as_str(),
+                "消しゴム" | "境界ぼかし" | "指先伸ばし" | "色混ぜ"
+            ) {
+                assert!(
+                    ground.chunks_exact(4).any(|p| p[0] > p[2]),
+                    "{}",
+                    brush.name
+                );
+                assert!(
+                    ground.chunks_exact(4).any(|p| p[0] < p[2]),
+                    "{}",
+                    brush.name
+                );
+                for other in &effects {
+                    let differing = pixels
+                        .chunks_exact(4)
+                        .zip(other.chunks_exact(4))
+                        .filter(|(a, b)| a.iter().zip(*b).any(|(x, y)| x.abs_diff(*y) > 12))
+                        .count();
+                    assert!(differing > 20, "{}: {differing}", brush.name);
+                }
+                effects.push(pixels.clone());
+            }
+            let changed = pixels
+                .chunks_exact(4)
+                .zip(ground.chunks_exact(4))
+                .filter(|(a, b)| a.iter().zip(*b).any(|(x, y)| x.abs_diff(*y) > 8))
+                .count();
+            assert!(changed > 20, "{} changed {changed} pixels", brush.name);
+        }
+        assert_eq!(effects.len(), 4);
+    }
 }
