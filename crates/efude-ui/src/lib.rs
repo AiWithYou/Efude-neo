@@ -1299,8 +1299,7 @@ pub struct EfudeApp {
     recording_stroke: bool,
     status: String,
     logo: Option<egui::TextureHandle>,
-    hue_cache: f32,
-    saturation_cache: f32,
+    picker_hsv: egui::ecolor::Hsva,
     sv_texture: Option<(f32, egui::TextureHandle)>,
     hsv_sliders: bool,
     hex_edit: String,
@@ -1825,8 +1824,7 @@ impl Default for EfudeApp {
             recording_stroke: false,
             status: "新しいキャンバス".into(),
             logo: None,
-            hue_cache: 0.,
-            saturation_cache: 0.,
+            picker_hsv: egui::ecolor::Hsva::default(),
             sv_texture: None,
             hsv_sliders: false,
             hex_edit: String::new(),
@@ -3113,17 +3111,7 @@ impl EfudeApp {
             + Vec2::new(self.doc.width as f32 / 2.0, self.doc.height as f32 / 2.0)
     }
     fn document_position(&self, pos: Pos2, rect: Rect, scale: f32) -> Vec2 {
-        let mut v = (pos - rect.center()) / scale;
-        let ca = self.view_rotation.to_radians().cos();
-        let sa = self.view_rotation.to_radians().sin();
-        v = Vec2::new(v.x * ca + v.y * sa, -v.x * sa + v.y * ca);
-        if self.flip_x {
-            v.x = -v.x;
-        }
-        if self.flip_y {
-            v.y = -v.y;
-        }
-        let mut position = v + Vec2::new(self.doc.width as f32 / 2.0, self.doc.height as f32 / 2.0);
+        let mut position = self.document_position_unsnapped(pos, rect, scale);
         if self.grid_snap && self.show_grid {
             let spacing = self.grid_size.max(1) as f32;
             position = (position / spacing).round() * spacing;

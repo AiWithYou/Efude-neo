@@ -62,7 +62,7 @@ Efude-neoは、852wa氏の[Efude](https://github.com/852wa/Efude)をもとにし
 
 ## 元のEfudeとの違い（Efude-neoの新機能・強化点）
 
-元のEfude 0.1.0（`fe7c6f7`）から、Efude-neo 0.5.0までに加わった機能と、操作が変わったところをまとめています。
+元のEfude 0.1.0（`fe7c6f7`）から、Efude-neo 0.5.1までに加わった機能と、操作が変わったところをまとめています。
 
 | 作業 | Efude-neoでできること |
 | --- | --- |

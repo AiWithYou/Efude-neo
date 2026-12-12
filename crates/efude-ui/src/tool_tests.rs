@@ -1072,6 +1072,99 @@ fn fill_fills_the_clicked_region_only() {
 }
 
 #[test]
+fn paint_precision_point_tools_target_the_pixel_under_the_cursor() {
+    for tool in [
+        Tool::Eyedropper,
+        Tool::Fill,
+        Tool::MagicWand,
+        Tool::ColorRange,
+    ] {
+        let mut h = Harness::new(40, 32);
+        h.app.show_grid = true;
+        h.app.grid_snap = true;
+        h.app.grid_size = 8;
+        h.app.flip_x = true;
+        h.app.view_rotation = 15.;
+        let ink = [240, 100, 20, 255];
+        h.fill_rect(21, 15, 22, 16, ink);
+        h.use_tool(tool);
+        h.click(v(21.85, 15.75));
+        match tool {
+            Tool::Eyedropper => assert_eq!(h.app.color, ink),
+            Tool::Fill => {
+                assert_eq!(h.pixel(21, 15), [0, 0, 0, 255]);
+                assert_eq!(h.pixel(22, 16), [0; 4]);
+                h.app.undo();
+                assert_eq!(h.pixel(21, 15), ink);
+            }
+            _ => {
+                assert!(h.selected(21, 15));
+                assert!(!h.selected(22, 16));
+            }
+        }
+    }
+}
+
+#[test]
+fn paint_precision_fill_ignores_margins_and_reaches_the_last_pixel() {
+    let mut h = Harness::new(64, 24);
+    h.app.zoom = 0.6;
+    h.use_tool(Tool::Fill);
+    for p in [v(-1., 12.), v(32., -0.1), v(64.1, 12.), v(32., 24.1)] {
+        h.click(p);
+        assert_eq!(h.app.history.undo_len(), 0, "outside paper: {p:?}");
+    }
+    h.click(v(63.9, 23.9));
+    assert_eq!(h.pixel(63, 23), [0, 0, 0, 255]);
+    assert_eq!(h.app.history.undo_len(), 1);
+}
+
+#[test]
+fn paint_precision_hsv_matches_srgb_and_keeps_hue_in_shadows() {
+    let mut h = Harness::new(100, 80);
+    h.app.color[3] = 93;
+    h.app.set_picker_hsv(0., 0., 0.5);
+    assert_eq!(h.app.color, [128, 128, 128, 93]);
+    h.app.set_picker_hsv(30. / 360., 1., 1.);
+    assert_eq!(h.app.color, [255, 128, 0, 93]);
+    h.app.set_picker_hsv(0.37, 0.75, 0.01);
+    h.frames(6);
+    assert_eq!(h.app.picker_hsv.h, 0.37);
+    assert_eq!(h.app.picker_hsv.s, 0.75);
+}
+
+#[test]
+fn paint_precision_compact_workspace_keeps_the_first_layer_and_brush_controls_visible() {
+    let mut h = Harness::new(64, 48);
+    EfudeApp::install_system_font(&h.ctx);
+    for english in [false, true] {
+        h.app.language_english = english;
+        for size in [v(900., 600.), SCREEN] {
+            for _ in 0..4 {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                    ..Default::default()
+                };
+                h.shapes = h.ctx.run(input, |ctx| h.app.update_ui(ctx)).shapes;
+            }
+            let row = h.app.layer_rows[0].1;
+            assert!(
+                row.bottom() <= size.y - 6. && row.right() <= size.x,
+                "{size:?}, english={english}: {row:?}"
+            );
+            let value = h.label_rect("5").expect("stabilization value");
+            assert!(value.bottom() < size.y, "{size:?}: {value:?}");
+            if size == SCREEN {
+                let palette = h
+                    .label_rect(if english { "Palette" } else { "パレット" })
+                    .unwrap();
+                assert!(palette.bottom() + 26. < size.y * 0.56, "{palette:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn eyedropper_picks_the_clicked_colour() {
     let mut h = Harness::new(400, 300);
     h.fill_rect(80, 80, 120, 120, [10, 200, 90, 255]);
@@ -3965,7 +4058,7 @@ fn stage3_black_accepts_saturation_and_value_after_hue_change() {
     let mut app = EfudeApp::default();
     app.color = [0, 0, 0, 255];
     app.set_picker_hsv(0.5, 0.0, 0.0);
-    app.set_picker_hsv(app.hue_cache, 1.0, 1.0);
+    app.set_picker_hsv(app.picker_hsv.h, 1.0, 1.0);
     assert_eq!(app.color, [0, 255, 255, 255]);
 }
 #[test]

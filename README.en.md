@@ -64,7 +64,7 @@ Draw with pressure-sensitive pens, pencils and watercolours, stroke stabilizatio
 
 ## Differences from original Efude
 
-These additions and improvements cover the changes from the original Efude 0.1.0 (`fe7c6f7`) through Efude-neo 0.5.0.
+These additions and improvements cover the changes from the original Efude 0.1.0 (`fe7c6f7`) through Efude-neo 0.5.1.
 
 | Task | What changed in Efude-neo |
 | --- | --- |

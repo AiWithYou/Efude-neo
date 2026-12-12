@@ -1,6 +1,36 @@
 // SPDX-License-Identifier: MPL-2.0
 // SPDX-FileCopyrightText: 2026 AiWithYou
 use super::*;
+use egui::ecolor::Hsva;
+
+// HSV in a paint editor is measured on the encoded RGB channels.
+// Keep the same conversion for the gradients, the cursor and the stored bytes.
+fn picker_rgb(hsv: Hsva) -> [u8; 3] {
+    hsv.to_rgb().map(|c| (c * 255.).round() as u8)
+}
+
+fn picker_color(hsv: Hsva) -> Color32 {
+    let [r, g, b] = picker_rgb(hsv);
+    Color32::from_rgb(r, g, b)
+}
+
+fn color_chip(ui: &mut egui::Ui, rgba: [u8; 4], side: f32) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(side), egui::Sense::click());
+    egui::color_picker::show_color_at(ui.painter(), swatch_color(rgba), rect);
+    let border = if response.hovered() {
+        Color32::WHITE
+    } else {
+        Color32::from_white_alpha(24)
+    };
+    ui.painter()
+        .rect_stroke(rect, 1., Stroke::new(1., border), egui::StrokeKind::Inside);
+    let [r, g, b, a] = rgba;
+    response.on_hover_text(format!(
+        "#{r:02X}{g:02X}{b:02X}  {:.0}%",
+        f32::from(a) * 100. / 255.
+    ))
+}
+
 pub(super) fn swatch_color([r, g, b, a]: [u8; 4]) -> Color32 {
     Color32::from_rgba_unmultiplied(r, g, b, a)
 }
@@ -70,7 +100,8 @@ impl EfudeApp {
     }
 
     fn color_ui_contents(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.spacing_mut().slider_width = (ui.available_width() - 158.).clamp(32., 142.);
+        ui.spacing_mut().item_spacing = Vec2::new(4., 4.);
+        ui.spacing_mut().slider_width = (ui.available_width() - 95.).clamp(32., 200.);
         self.picker_ui(ui, ctx);
         ui.separator();
         ui.label(self.text("パレット", "Palette"));
@@ -78,17 +109,10 @@ impl EfudeApp {
             let mut chosen = None;
             let mut removed = None;
             for (i, rgba) in self.palette.iter().enumerate() {
-                let swatch = Color32::from_rgba_unmultiplied(rgba[0], rgba[1], rgba[2], rgba[3]);
-                let response = ui
-                    .add(
-                        egui::Button::new("")
-                            .fill(swatch)
-                            .min_size(Vec2::splat(24.)),
-                    )
-                    .on_hover_text(self.text(
-                        "クリックで選択 / 右クリックで削除",
-                        "Click to use, right-click to remove",
-                    ));
+                let response = color_chip(ui, *rgba, 22.).on_hover_text(self.text(
+                    "クリックで選択 / 右クリックで削除",
+                    "Click to use, right-click to remove",
+                ));
                 if response.clicked() {
                     chosen = Some(i);
                 }
@@ -204,24 +228,31 @@ impl EfudeApp {
         }
     }
     pub(super) fn set_picker_hsv(&mut self, h: f32, s: f32, v: f32) {
-        self.hue_cache = h;
-        self.saturation_cache = s;
-        self.color[..3].copy_from_slice(&egui::ecolor::Hsva::new(h, s, v, 1.).to_srgb());
+        self.picker_hsv = Hsva::new(h, s, v, 1.);
+        self.color[..3].copy_from_slice(&picker_rgb(self.picker_hsv));
         self.transparent_color = false;
     }
-    fn picker_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        use egui::ecolor::Hsva;
-        let mut hsv = Hsva::from_srgba_unmultiplied(self.color);
-        if hsv.s > 0. && hsv.v > 0. {
-            self.hue_cache = hsv.h;
+
+    fn current_hsv(&mut self) -> Hsva {
+        let [r, g, b, _] = self.color;
+        // Don't quantize a slider position back through 8-bit RGB every
+        // frame. In the shadows even the hue can jump by several degrees.
+        if [r, g, b] != picker_rgb(self.picker_hsv) {
+            let mut hsv = Hsva::from_rgb([r, g, b].map(|v| f32::from(v) / 255.));
+            if hsv.s == 0. {
+                hsv.h = self.picker_hsv.h;
+            }
+            if hsv.v == 0. {
+                hsv.s = self.picker_hsv.s;
+            }
+            self.picker_hsv = hsv;
         }
-        if hsv.v > 0. {
-            self.saturation_cache = hsv.s;
-        } else {
-            hsv.s = self.saturation_cache;
-        }
-        hsv.h = self.hue_cache;
-        let side = 176usize;
+        self.picker_hsv
+    }
+
+    fn color_wheel_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, size: f32) {
+        let hsv = self.current_hsv();
+        let side = 384usize;
         let wheel = self
             .color_wheel
             .get_or_insert_with(|| {
@@ -231,13 +262,12 @@ impl EfudeApp {
                             / (side as f32 * 0.5)
                             - Vec2::splat(1.);
                         if (0.84..=1.).contains(&p.length()) {
-                            Hsva::new(
+                            picker_color(Hsva::new(
                                 (p.angle() / std::f32::consts::TAU).rem_euclid(1.),
                                 1.,
                                 1.,
                                 1.,
-                            )
-                            .into()
+                            ))
                         } else {
                             Color32::TRANSPARENT
                         }
@@ -256,7 +286,12 @@ impl EfudeApp {
         if self.sv_texture.as_ref().is_none_or(|(h, _)| *h != hsv.h) {
             let pixels = (0..96 * 96)
                 .map(|i| {
-                    Hsva::new(hsv.h, (i % 96) as f32 / 95., 1. - (i / 96) as f32 / 95., 1.).into()
+                    picker_color(Hsva::new(
+                        hsv.h,
+                        (i % 96) as f32 / 95.,
+                        1. - (i / 96) as f32 / 95.,
+                        1.,
+                    ))
                 })
                 .collect();
             self.sv_texture = Some((
@@ -271,7 +306,6 @@ impl EfudeApp {
                 ),
             ));
         }
-        let size = ui.available_width().min(176.);
         let (ring, response) =
             ui.allocate_exact_size(Vec2::splat(size), egui::Sense::click_and_drag());
         let square = Rect::from_center_size(ring.center(), Vec2::splat(size * 0.57));
@@ -307,6 +341,9 @@ impl EfudeApp {
                 );
             }
         }
+    }
+
+    fn dual_swatches(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             let (area, _) = ui.allocate_exact_size(Vec2::new(48., 35.), egui::Sense::hover());
             let labels = if self.language_english {
@@ -382,12 +419,28 @@ impl EfudeApp {
                 self.reset_colors();
             }
         });
+    }
+
+    fn color_controls(&mut self, ui: &mut egui::Ui) {
+        self.dual_swatches(ui);
         self.transparent_color_button(ui);
         let label = self.text("描画色の不透明度", "Color opacity");
-        ui.scope(|ui| {
-            ui.spacing_mut().slider_width = (ui.available_width() - 66.).clamp(44., 220.);
-            color_opacity_slider(ui, &mut self.color[3], label);
-        });
+        ui.spacing_mut().slider_width = (ui.available_width() - 56.).clamp(32., 180.);
+        color_opacity_slider(ui, &mut self.color[3], label);
+    }
+
+    fn picker_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let width = ui.available_width();
+        if width >= 238. {
+            let size = (width - 122.).min(210.);
+            ui.horizontal_top(|ui| {
+                self.color_wheel_ui(ui, ctx, size);
+                ui.vertical(|ui| self.color_controls(ui));
+            });
+        } else {
+            ui.vertical_centered(|ui| self.color_wheel_ui(ui, ctx, width.min(140.)));
+            ui.scope(|ui| self.color_controls(ui));
+        }
         egui::CollapsingHeader::new(self.text("色の数値", "Color values"))
             .id_salt("color-values")
             .show(ui, |ui| {
@@ -396,11 +449,26 @@ impl EfudeApp {
                     ui.selectable_value(&mut self.hsv_sliders, true, "HSV");
                 });
                 if self.hsv_sliders {
+                    let mut hsv = self.current_hsv();
                     let mut changed = false;
-                    for (v, label) in [(&mut hsv.h, "H"), (&mut hsv.s, "S"), (&mut hsv.v, "V")] {
-                        changed |= ui
-                            .add(egui::Slider::new(v, 0.0..=1.0).text(label))
-                            .changed();
+                    for (v, label, max, suffix) in [
+                        (&mut hsv.h, "H", 360., "°"),
+                        (&mut hsv.s, "S", 100., "%"),
+                        (&mut hsv.v, "V", 100., "%"),
+                    ] {
+                        let mut display = *v * max;
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut display, 0.0..=max)
+                                    .max_decimals(1)
+                                    .suffix(suffix)
+                                    .text(label),
+                            )
+                            .changed()
+                        {
+                            *v = display / max;
+                            changed = true;
+                        }
                     }
                     if changed {
                         self.set_picker_hsv(hsv.h, hsv.s, hsv.v);
@@ -436,14 +504,7 @@ impl EfudeApp {
         ui.label(self.text("最近使った色", "Recent colors"));
         ui.horizontal_wrapped(|ui| {
             for &color in &self.recent_colors {
-                if ui
-                    .add(
-                        egui::Button::new("")
-                            .min_size(Vec2::splat(18.))
-                            .fill(swatch_color(color)),
-                    )
-                    .clicked()
-                {
+                if color_chip(ui, color, 20.).clicked() {
                     self.color = color;
                     self.transparent_color = false;
                 }

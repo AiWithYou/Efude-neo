@@ -518,33 +518,65 @@ impl EfudeApp {
     /// Quick adjustments for the active preset.
     fn tool_brush_properties(&mut self, ui: &mut egui::Ui) {
         let english = self.language_english;
-        ui.spacing_mut().slider_width = (ui.available_width() - 66.).clamp(44., 220.);
-        let size_label = ui.label(if english { "Size" } else { "サイズ" });
-        ui.add(
+        let narrow = ui.available_width() < 212.;
+        let stacked = ui.clip_rect().height() >= 194.;
+        let label_width = if stacked {
+            0.
+        } else if narrow {
+            42.
+        } else {
+            96.
+        };
+        ui.spacing_mut().item_spacing.x = 4.;
+        ui.spacing_mut().slider_width = (ui.available_width() - label_width - 68.).clamp(28., 230.);
+        let row = |ui: &mut egui::Ui, label: &str, short: &str, slider: egui::Slider<'_>| {
+            if stacked {
+                let title = ui.label(label);
+                ui.add(slider).labelled_by(title.id);
+                return;
+            }
+            ui.horizontal(|ui| {
+                let x = ui.cursor().left();
+                let title = ui
+                    .label(if narrow { short } else { label })
+                    .on_hover_text(label);
+                ui.add_space((x + label_width - ui.cursor().left()).max(0.));
+                ui.add(slider).labelled_by(title.id);
+            });
+        };
+        row(
+            ui,
+            if english { "Size" } else { "サイズ" },
+            if english { "Size" } else { "太さ" },
             egui::Slider::new(&mut self.size, 1.0..=MAX_BRUSH_SIZE)
                 .logarithmic(true)
                 .custom_formatter(|value, decimals| {
                     egui::emath::format_with_decimals_in_range(value, 0..=*decimals.end())
                 })
                 .suffix(" px"),
-        )
-        .labelled_by(size_label.id);
+        );
         let brush = &mut self.brushes[self.selected_brush];
         brush.size = self.size;
-        let opacity_label = ui.label(if english {
-            "Brush opacity"
-        } else {
-            "ブラシ不透明度"
-        });
-        ui.add(percentage_slider(&mut brush.opacity, 1., ""))
-            .labelled_by(opacity_label.id);
-        let stabilization_label = ui.label(if english {
-            "Stabilization"
-        } else {
-            "手ブレ補正"
-        });
-        ui.add(egui::Slider::new(&mut brush.stabilization, 0..=15))
-            .labelled_by(stabilization_label.id);
+        row(
+            ui,
+            if english {
+                "Brush opacity"
+            } else {
+                "ブラシ不透明度"
+            },
+            if english { "Alpha" } else { "濃度" },
+            percentage_slider(&mut brush.opacity, 1., ""),
+        );
+        row(
+            ui,
+            if english {
+                "Stabilization"
+            } else {
+                "手ブレ補正"
+            },
+            if english { "Stab." } else { "補正" },
+            egui::Slider::new(&mut brush.stabilization, 0..=15),
+        );
     }
 
     /// View, grid, symmetry and sub view settings (from the View menu).
@@ -879,13 +911,14 @@ impl EfudeApp {
         // (the rail still scrolls below the smallest size).
         let tools: usize = TOOL_GROUPS.iter().map(|group| group.len()).sum();
         let separators = (TOOL_GROUPS.len() - 1) as f32 * 9.0;
-        let button = ((ui.available_height() - separators) / tools as f32 - 4.0).clamp(26.0, 34.0);
+        let gap = if ui.available_height() < 840. { 2. } else { 4. };
+        let button = ((ui.available_height() - separators) / tools as f32 - gap).clamp(22., 34.);
         egui::ScrollArea::vertical()
             .id_salt("tool_rail_scroll")
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
             .show(ui, |ui| {
                 ui.vertical_centered(|ui| {
-                    ui.spacing_mut().item_spacing.y = 4.0;
+                    ui.spacing_mut().item_spacing.y = gap;
                     for (index, group) in TOOL_GROUPS.iter().enumerate() {
                         if index > 0 {
                             ui.add_space(4.0);
@@ -935,9 +968,18 @@ impl EfudeApp {
     }
 
     pub(crate) fn brush_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.horizontal_wrapped(|ui| {
+        let narrow = ui.available_width() < 212.;
+        ui.spacing_mut().item_spacing = Vec2::new(4., 4.);
+        ui.spacing_mut().button_padding.x = 5.;
+        ui.horizontal(|ui| {
+            let settings = self.text("ブラシの詳細設定…", "Brush Settings…");
             if ui
-                .button(self.text("ブラシの詳細設定…", "Brush Settings…"))
+                .button(if narrow {
+                    self.text("設定…", "Edit…")
+                } else {
+                    settings
+                })
+                .on_hover_text(settings)
                 .clicked()
             {
                 self.show_brush_settings = true;
@@ -945,16 +987,25 @@ impl EfudeApp {
             let hint = self.text("ブラシを検索", "Search brushes");
             ui.add(
                 egui::TextEdit::singleline(&mut self.brush_search)
-                    .desired_width((ui.available_width() - 12.).clamp(64., 220.))
+                    .desired_width((ui.available_width() - 10.).clamp(32., 220.))
                     .hint_text(hint),
             );
         });
         ui.horizontal_wrapped(|ui| {
-            for (index, (ja, en)) in [
-                ("すべて", "All"),
-                ("ペン・鉛筆", "Pen / pencil"),
-                ("塗り・水彩", "Paint / watercolor"),
-                ("消去・ぼかし・指先", "Erase / blur / smudge"),
+            ui.spacing_mut().button_padding.x = if narrow { 3. } else { 6. };
+            for (index, (ja, en, hint)) in [
+                ("全て", "All", self.text("すべてのブラシ", "All brushes")),
+                ("線", "Pen", self.text("ペン・鉛筆", "Pen / pencil")),
+                (
+                    "塗り",
+                    "Paint",
+                    self.text("塗り・水彩", "Paint / watercolor"),
+                ),
+                (
+                    "加工",
+                    "Edit",
+                    self.text("消しゴム・ぼかし・指先", "Eraser / blur / smudge"),
+                ),
             ]
             .into_iter()
             .enumerate()
@@ -963,7 +1014,8 @@ impl EfudeApp {
                     &mut self.brush_category,
                     index,
                     if self.language_english { en } else { ja },
-                );
+                )
+                .on_hover_text(hint);
             }
         });
         egui::ScrollArea::vertical()
@@ -1044,12 +1096,15 @@ impl EfudeApp {
         action: &mut Option<PresetAction>,
     ) {
         let english = self.language_english;
-        let row_height = 32.0;
+        let row_height = if width < 170. { 26. } else { 32. };
         let max_preview_width = (row_height - 2.) * PREVIEW_SIZE[0] as f32 / PREVIEW_SIZE[1] as f32;
         let preview_width = (width * 0.37).clamp(36.0, max_preview_width);
-        let texture = self.brush_preview(index, ctx);
         let (rect, response) =
             ui.allocate_exact_size(Vec2::new(width, row_height), egui::Sense::click());
+        if !ui.is_rect_visible(rect) && !response.context_menu_opened() {
+            return;
+        }
+        let texture = self.brush_preview(index, ctx);
         let selected = index == self.selected_brush;
         let painter = ui.painter();
         if selected {

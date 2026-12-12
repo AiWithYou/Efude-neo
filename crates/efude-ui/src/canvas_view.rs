@@ -11,6 +11,15 @@ impl EfudeApp {
             && (0.0..=self.doc.height as f32).contains(&point.y)
     }
 
+    // Pixel tools address the cell under the pointer. Snapping and rounding
+    // are for geometric points and would select a neighbouring cell.
+    fn pixel_at_pointer(&self, pos: Pos2, rect: Rect, scale: f32) -> Option<(u32, u32)> {
+        let p = self.document_position_unsnapped(pos, rect, scale);
+        ((0.0..self.doc.width as f32).contains(&p.x)
+            && (0.0..self.doc.height as f32).contains(&p.y))
+        .then_some((p.x as u32, p.y as u32))
+    }
+
     fn start_window_samples(&mut self, ctx: &egui::Context, origin: Pos2, rect: Rect, scale: f32) {
         self.stroke_started_at = Some(std::time::Instant::now());
         self.window_samples_started = false;
@@ -715,31 +724,28 @@ impl EfudeApp {
             )
         {
             if let Some(p) = hover.or_else(|| response.dragged_by(primary).then_some(pos).flatten())
+                && let Some((x, y)) = self.pixel_at_pointer(p, rect, scale)
+                && let Some(sample) = self.sample_eyedropper(x as i32, y as i32)
             {
-                let q = self.document_position_unsnapped(p, rect, scale);
-                if let Some(sample) = self.sample_eyedropper(q.x.floor() as i32, q.y.floor() as i32)
+                let before = *self.studio.sampled_from.get_or_insert(self.color);
+                for (half, color) in [(0, before), (1, sample)] {
+                    let path = (0..=32)
+                        .map(|i| {
+                            p + Vec2::angled((half as f32 + i as f32 / 32.) * std::f32::consts::PI)
+                                * 19.
+                        })
+                        .collect();
+                    painter.add(egui::Shape::line(
+                        path,
+                        Stroke::new(6., color_panel::swatch_color(color)),
+                    ));
+                }
+                if response.dragged_by(primary)
+                    || response.drag_started_by(primary)
+                    || response.drag_stopped_by(primary)
                 {
-                    let before = *self.studio.sampled_from.get_or_insert(self.color);
-                    for (half, color) in [(0, before), (1, sample)] {
-                        let path = (0..=32)
-                            .map(|i| {
-                                p + Vec2::angled(
-                                    (half as f32 + i as f32 / 32.) * std::f32::consts::PI,
-                                ) * 19.
-                            })
-                            .collect();
-                        painter.add(egui::Shape::line(
-                            path,
-                            Stroke::new(6., color_panel::swatch_color(color)),
-                        ));
-                    }
-                    if response.dragged_by(primary)
-                        || response.drag_started_by(primary)
-                        || response.drag_stopped_by(primary)
-                    {
-                        self.color = sample;
-                        self.transparent_color = false;
-                    }
+                    self.color = sample;
+                    self.transparent_color = false;
                 }
             }
             return true;
@@ -1471,11 +1477,14 @@ impl EfudeApp {
                         Some((self.selection.active, self.selection.mask.clone()));
                     self.begin_move(xy);
                 }
-                Tool::Fill => self.fill_at(xy.0.max(0) as u32, xy.1.max(0) as u32),
-                Tool::Eyedropper => {
-                    if let Some(sample) = self.sample_eyedropper(xy.0, xy.1) {
-                        self.color = sample;
-                        self.transparent_color = false;
+                Tool::Fill | Tool::Eyedropper => {
+                    if let Some((x, y)) = self.pixel_at_pointer(pos, rect, scale) {
+                        if self.tool == Tool::Fill {
+                            self.fill_at(x, y);
+                        } else if let Some(sample) = self.sample_eyedropper(x as i32, y as i32) {
+                            self.color = sample;
+                            self.transparent_color = false;
+                        }
                     }
                 }
                 Tool::LassoSelect => {
@@ -1614,38 +1623,36 @@ impl EfudeApp {
                 if self.selection_points.last().copied() != Some(point) {
                     self.selection_points.push(point);
                 }
-            } else if matches!(self.tool, Tool::MagicWand | Tool::ColorRange) {
-                let x = q.x.round() as i32;
-                let y = q.y.round() as i32;
-                if x >= 0 && y >= 0 && x < self.doc.width as i32 && y < self.doc.height as i32 {
-                    self.begin_selection_operation(ctx.input(|input| input.modifiers));
-                    let pixels = self.selection_reference_pixels();
-                    if self.tool == Tool::MagicWand {
-                        self.selection.contiguous_color_pixels(
-                            &pixels,
-                            self.doc.width,
-                            self.doc.height,
-                            x as u32,
-                            y as u32,
-                            self.selection_tolerance,
-                        );
-                    } else {
-                        let index = ((y as u32 * self.doc.width + x as u32) * 4) as usize;
-                        let color = pixels
-                            .get(index..index + 4)
-                            .and_then(|rgba| rgba.try_into().ok())
-                            .unwrap_or([0; 4]);
-                        self.selection.color_range_pixels(
-                            &pixels,
-                            self.doc.width,
-                            self.doc.height,
-                            color,
-                            self.selection_tolerance,
-                        );
-                    }
-                    self.apply_selection_symmetry();
-                    self.finish_selection_operation();
+            } else if matches!(self.tool, Tool::MagicWand | Tool::ColorRange)
+                && let Some((x, y)) = self.pixel_at_pointer(pos, rect, scale)
+            {
+                self.begin_selection_operation(ctx.input(|input| input.modifiers));
+                let pixels = self.selection_reference_pixels();
+                if self.tool == Tool::MagicWand {
+                    self.selection.contiguous_color_pixels(
+                        &pixels,
+                        self.doc.width,
+                        self.doc.height,
+                        x,
+                        y,
+                        self.selection_tolerance,
+                    );
+                } else {
+                    let index = ((y * self.doc.width + x) * 4) as usize;
+                    let color = pixels
+                        .get(index..index + 4)
+                        .and_then(|rgba| rgba.try_into().ok())
+                        .unwrap_or([0; 4]);
+                    self.selection.color_range_pixels(
+                        &pixels,
+                        self.doc.width,
+                        self.doc.height,
+                        color,
+                        self.selection_tolerance,
+                    );
                 }
+                self.apply_selection_symmetry();
+                self.finish_selection_operation();
             }
         }
         if response.hovered() {

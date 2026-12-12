@@ -51,26 +51,26 @@ impl EfudeApp {
     pub(crate) fn layers_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let owned = self.editable_object_layers();
         let english = self.language_english;
+        ui.spacing_mut().item_spacing = Vec2::new(4., 3.);
+        ui.spacing_mut().button_padding = Vec2::new(4., 2.);
+        if ui.available_width() < 220. {
+            ui.spacing_mut().button_padding = Vec2::new(3., 1.);
+            ui.spacing_mut().interact_size.y = 20.;
+        }
         self.layer_controls(ui);
         egui::ScrollArea::vertical()
             .id_salt("layer-list-and-details")
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     if ui
-                        .button(self.text("表示レイヤーを統合", "Merge Visible Layers"))
-                        .clicked()
-                    {
-                        self.merge_visible_layers();
-                    }
-                    if ui
-                        .button(self.text("＋ラスター", "+ Raster Layer"))
+                        .button(self.text("＋ラスター", "+ Raster"))
                         .on_hover_text("Ctrl+Shift+N")
                         .clicked()
                     {
                         self.add_raster_layer();
                     }
                     if ui
-                        .button(self.text("＋ベクター", "+ Vector Layer"))
+                        .button(self.text("＋ベクター", "+ Vector"))
                         .on_hover_text(self.text(
                             "線をあとから消したり動かしたりできるレイヤー",
                             "A layer whose lines can be erased and moved later",
@@ -119,7 +119,12 @@ impl EfudeApp {
                     {
                         self.duplicate_layer_subtree();
                     }
-                    if ui.button(self.text("削除", "Delete")).clicked() && self.doc.layers.len() > 1
+                    if ui
+                        .add_enabled(
+                            self.doc.layers.len() > 1,
+                            egui::Button::new(self.text("削除", "Delete")),
+                        )
+                        .clicked()
                     {
                         self.delete_document_layer(self.selected_layer);
                     }
@@ -302,7 +307,9 @@ impl EfudeApp {
                             } else {
                                 Color32::from_gray(150)
                             };
-                            let mut x = row.left() + 6.0 + depth as f32 * 14.0;
+                            let reserved = if l.mask.is_some() { 196. } else { 160. };
+                            let indent = (depth as f32 * 14.).min((row.width() - reserved).max(0.));
+                            let mut x = row.left() + 6.0 + indent;
                             let mut clicked_control = false;
                             // Folder expander.
                             if l.kind == LayerKind::Folder && has_children {
@@ -341,7 +348,9 @@ impl EfudeApp {
                                     Stroke::NONE,
                                 ));
                             }
-                            x += 16.0;
+                            if row.width() >= 210. || l.kind == LayerKind::Folder {
+                                x += 16.0;
+                            }
                             // Visibility (eye).
                             let eye = Rect::from_center_size(
                                 Pos2::new(x + 9.0, row.center().y),
@@ -462,29 +471,41 @@ impl EfudeApp {
                                 }
                                 x += 22.0;
                             }
-                            painter.text(
-                                Pos2::new(x, row.center().y),
-                                egui::Align2::LEFT_CENTER,
-                                format!(
-                                    "{}{}{}{}{}{}",
-                                    l.name,
-                                    if l.blend == BlendMode::Normal {
-                                        String::new()
-                                    } else {
-                                        format!(" · {}", blend_mode_name(l.blend, english))
-                                    },
-                                    if l.opacity < 1. {
-                                        format!(" {:.0}%", l.opacity * 100.)
-                                    } else {
-                                        String::new()
-                                    },
-                                    if l.alpha_lock { " α" } else { "" },
-                                    if l.locked { " 🔒" } else { "" },
-                                    if l.clipping { " ↳" } else { "" }
-                                ),
-                                egui::FontId::proportional(14.0),
+                            let title = format!(
+                                "{}{}{}{}{}{}",
+                                l.name,
+                                if l.blend == BlendMode::Normal {
+                                    String::new()
+                                } else {
+                                    format!(" · {}", blend_mode_name(l.blend, english))
+                                },
+                                if l.opacity < 1. {
+                                    format!(" {:.0}%", l.opacity * 100.)
+                                } else {
+                                    String::new()
+                                },
+                                if l.alpha_lock { " α" } else { "" },
+                                if l.locked { " 🔒" } else { "" },
+                                if l.clipping { " ↳" } else { "" }
+                            );
+                            let mut job = egui::text::LayoutJob::simple_singleline(
+                                title,
+                                egui::FontId::proportional(14.),
                                 text_color,
                             );
+                            job.wrap = egui::text::TextWrapping::truncate_at_width(
+                                (row.right() - 49. - x).max(0.),
+                            );
+                            let text = painter.layout_job(job);
+                            if text.elided {
+                                response.clone().on_hover_text(&text.job.text);
+                            }
+                            let pos = Pos2::new(x, row.center().y - text.size().y * 0.5);
+                            let mut clip = row;
+                            clip.max.x -= 48.;
+                            painter
+                                .with_clip_rect(clip.intersect(painter.clip_rect()))
+                                .galley(pos, text, text_color);
                             for (offset, up) in [(46.0, true), (24.0, false)] {
                                 let r = Rect::from_center_size(
                                     Pos2::new(row.right() - offset + 10.0, row.center().y),
@@ -1031,7 +1052,7 @@ impl EfudeApp {
             LayerAction::Duplicate => self.duplicate_layer_subtree(),
             LayerAction::MergeDown => self.merge_selected(false),
             LayerAction::MergeFolder => self.merge_selected(true),
-            LayerAction::MergeVisible => self.merge_visible(false),
+            LayerAction::MergeVisible => self.merge_visible_layers(),
             LayerAction::CopyMerged => self.merge_visible(true),
             LayerAction::SelectAlpha => self.select_layer_alpha(),
             LayerAction::Rasterize => self.rasterize_layer(i),
@@ -1077,9 +1098,13 @@ impl EfudeApp {
         let (opacity, blend, id) = (l.opacity, l.blend, l.id);
         let width = ui.available_width();
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().slider_width = (width * 0.70 - 110.).clamp(45., 140.);
+            let combo_width = (width * 0.37).clamp(56., 120.);
+            let show_label = width >= 310.;
+            ui.spacing_mut().slider_width =
+                (width - combo_width - if show_label { 122. } else { 60. }).clamp(32., 160.);
             egui::ComboBox::from_id_salt("layer-blend")
-                .width((width * 0.30).clamp(60., 120.))
+                .width(combo_width)
+                .truncate()
                 .selected_text(blend_mode_name(l.blend, english))
                 .show_ui(ui, |ui| {
                     for mode in BLEND_MODES {
@@ -1093,15 +1118,24 @@ impl EfudeApp {
                     "合成モード"
                 });
 
+            let opacity_label = if english { "Opacity" } else { "不透明度" };
             ui.add(crate::layout::percentage_slider(
                 &mut l.opacity,
                 0.,
-                if english { "Opacity" } else { "不透明度" },
-            ));
+                if show_label { opacity_label } else { "" },
+            ))
+            .on_hover_text(opacity_label);
         });
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().button_padding.x = 2.;
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
             ui.add_enabled_ui(l.kind == LayerKind::Raster && !l.is_vector(), |ui| {
                 ui.toggle_value(&mut l.alpha_lock, "α")
+                    .on_hover_text(if english {
+                        "Lock transparent pixels"
+                    } else {
+                        "透明ピクセルをロック"
+                    })
             });
             for (value, ja, en) in [
                 (&mut l.clipping, "クリップ", "Clip"),
