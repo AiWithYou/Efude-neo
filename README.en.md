@@ -40,7 +40,7 @@ The original Efude has separate releases. Use the link above to download **Efude
 
 The interface starts in Japanese. Select **English** from the **ヘルプ (Help)** menu to switch languages.
 
-1. Use **File → New…** (Ctrl+N), choose the canvas dimensions and create the canvas.
+1. Under **File → New…** (Ctrl+N), choose the dimensions and a [layer set](docs/images/new-canvas-en.png), then select **Create**. **Color illustration** gives you separate layers for line art, light, shadows and flats.
 2. Choose one of ten presets, such as Liner or Grain Pencil, in **Brush**. Set the colour in **Color** and the size (px) and brush opacity (%) in **Tool**, then draw on the canvas.
 3. Press **Ctrl+S** to save an `.efude` document. On the first save, choose its location and name.
 4. To share an image, use **File → Export…** and choose PNG or JPEG.
@@ -55,6 +55,8 @@ Common controls with the default shortcuts:
 | Zoom | Mouse wheel |
 | Pan the canvas | Hold Space and drag |
 | Fit the canvas to the view | Ctrl+0 |
+| Hide or restore panels | Tab |
+| Switch between the drawing colour and transparency | Shift+X |
 
 See the [User Guide](docs/USER_GUIDE.md) and in-app Help for detailed steps and shortcuts.
 
@@ -64,10 +66,12 @@ Draw with pressure-sensitive pens, pencils and watercolours, stroke stabilizatio
 
 ## Differences from original Efude
 
-These additions and improvements cover the changes from the original Efude 0.1.0 (`fe7c6f7`) through Efude-neo 0.5.1.
+These additions and improvements cover the changes from the original Efude 0.1.0 (`fe7c6f7`) through Efude-neo 0.6.0.
 
 | Task | What changed in Efude-neo |
 | --- | --- |
+| Set up a drawing | Choose a layer set on a new canvas or use **Layer → Add layer set** in an open document. Color illustration starts on Line art, above Flats, Shadows (Multiply at 40%) and Light (Screen at 60%). |
+| Make room for the canvas | Press `Tab` to hide or restore panels. Use `Shift+X` to switch between transparency and the drawing colour with the same brush. In **Preferences → Drawing display** you can turn off brush samples, animated selection dashes and the stabilization guide individually. |
 | Pick a colour | Choose hue on the outer ring and saturation and brightness in the inner square. Switch between RGB and HSV or enter a `#RRGGBB` value. Press `X` to swap the foreground and background swatches or `D` to reset them to black and white. The last 16 colours retain RGB independently of opacity. |
 | Find a brush and vary its marks | Search by name or filter by category. Vary hue, saturation and brightness within a stroke, or turn the brush tip to follow the direction of the line. |
 | Recolour without losing soft edges | Alpha lock preserves raster pixel opacity with CPU and GPU brushes, shapes, gradients, pastes, fills and filters. It blocks erasing, moving and transforming. Layer colour tints the artwork while preserving its original pixels. The tint appears in both CPU and GPU views and in PNG, JPEG and PSD exports. |
@@ -81,7 +85,7 @@ These additions and improvements cover the changes from the original Efude 0.1.0
 ### Guides, finishing checks and recording
 
 - **Tracing guide** — Use **View → Tracing guide** to place an image below the drawing layers and adjust its opacity, position and scale. It is saved in the document and excluded from normal PNG, JPEG and PSD exports.
-- **Finishing check** — Use **Edit → Finishing check…** to highlight transparent holes, isolated dots and artwork outside the finish area. It does not change the pixels; click a candidate to inspect it more closely.
+- **Finishing check** — Use **Edit → Finishing check…** to highlight transparent holes, isolated dots and artwork outside the finish area. Filter by kind and use **Previous** or **Next** to zoom in. **Restore view** returns to the original position and zoom. No pixels are changed.
 - **Timelapse** — Use **Record → Start timelapse recording…** to capture the drawing process and export MP4 or MJPEG AVI. Choose whether to include the tracing guide before recording. MP4 export lets you set the total duration, final-image hold, video dimensions and fit mode.
 - **Macros** — Record layer creation, duplication, naming, visibility, opacity and blend modes, edit their targets and steps, and replay them in another document. Replay is a single Undo step. Brush strokes and screen interactions are not recorded.
 

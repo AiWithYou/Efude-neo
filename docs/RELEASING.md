@@ -54,6 +54,16 @@ user-facing release notes, including changed file compatibility and any
 separately installed requirements. FFmpeg is not bundled; MP4 export needs
 an FFmpeg build with `libx264`, while AVI works without it.
 
+## Local GPU display check
+
+Run `cargo test -p efude-ui --lib tool_tests::gpu_ -- --nocapture` to verify
+the display on a machine with a GPU. Look for the adapter name in the output.
+The four-pixel comparisons share one device and pipeline per test process.
+Each case uses a separate output texture and readback buffer. The cases cover
+clipping over a tracing guide, dodge and burn at channel limits, and all 14
+blend modes with translucent pixels in both blend spaces. If no adapter is
+available, the log reports the skip.
+
 ## Publishing the engine crates to crates.io
 
 The engine crates (`efude-core`, `efude-input`, `efude-stroke`,

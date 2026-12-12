@@ -108,9 +108,7 @@ impl egui_dock::TabViewer for PaneViewer<'_> {
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Pane) {
         let (app, ctx) = (&mut *self.app, self.ctx);
         if *tab == Pane::Canvas {
-            app.document_tabs_ui(ui);
-            app.canvas_view(ui, ctx);
-            app.zoom_indicator(ui);
+            app.canvas_pane(ui, ctx);
             return;
         }
         // Sliders shrink with narrow panels so their values stay in view.
@@ -351,6 +349,12 @@ pub(super) fn walk_history(mut current: usize, target: usize, mut step: impl FnM
 }
 
 impl EfudeApp {
+    fn canvas_pane(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        self.document_tabs_ui(ui);
+        self.canvas_view(ui, ctx);
+        self.zoom_indicator(ui);
+    }
+
     /// Lays out everything: menu bar, tool rail and the workspace.
     pub(crate) fn layout_ui(&mut self, ctx: &egui::Context) {
         self.menu_bar(ctx);
@@ -406,7 +410,7 @@ impl EfudeApp {
                 self.confirm_layer_clear = false;
             }
         }
-        if self.show_tools_panel {
+        if !self.panels_hidden && self.show_tools_panel {
             egui::SidePanel::left("tool_rail")
                 .exact_width(RAIL_WIDTH)
                 .resizable(false)
@@ -417,21 +421,26 @@ impl EfudeApp {
                 )
                 .show(ctx, |ui| self.tool_rail(ui));
         }
-        if self.workspace.find_tab(&Pane::Canvas).is_none() {
-            self.workspace = default_workspace();
-        }
-        let mut workspace = std::mem::replace(&mut self.workspace, DockState::new(Vec::new()));
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(PANEL_DARK))
             .show(ctx, |ui| {
+                if self.panels_hidden {
+                    self.canvas_pane(ui, ctx);
+                    return;
+                }
+                if self.workspace.find_tab(&Pane::Canvas).is_none() {
+                    self.workspace = default_workspace();
+                }
+                let mut workspace =
+                    std::mem::replace(&mut self.workspace, DockState::new(Vec::new()));
                 DockArea::new(&mut workspace)
                     .id(egui::Id::new("efude-workspace"))
                     .style(dock_style(ctx))
                     .show_leaf_close_all_buttons(false)
                     .show_leaf_collapse_buttons(false)
                     .show_inside(ui, &mut PaneViewer { app: self, ctx });
+                self.workspace = workspace;
             });
-        self.workspace = workspace;
         if self.show_new_document {
             self.new_document_window(ctx);
         }
@@ -459,6 +468,7 @@ impl EfudeApp {
     /// Brings the tool properties panel to the front (opening it if it
     /// was closed).
     pub(crate) fn show_tool_pane(&mut self) {
+        self.panels_hidden = false;
         match self.workspace.find_tab(&Pane::Tool) {
             Some(location) => {
                 self.workspace.set_active_tab(location);
@@ -749,8 +759,22 @@ impl EfudeApp {
                     });
                     ui.menu_button(self.text("表示", "View"), |ui| {
                         ui.set_min_width(200.0);
+                        let panels = if self.panels_hidden {
+                            self.text("パネルを表示", "Show panels")
+                        } else {
+                            self.text("パネルを隠す", "Hide panels")
+                        };
+                        if ui
+                            .add(egui::Button::new(panels).shortcut_text("Tab"))
+                            .clicked()
+                        {
+                            self.panels_hidden = !self.panels_hidden;
+                            ui.close_menu();
+                        }
                         let tools = self.text("ツールバー", "Tool Bar");
-                        ui.checkbox(&mut self.show_tools_panel, tools);
+                        if ui.checkbox(&mut self.show_tools_panel, tools).changed() {
+                            self.panels_hidden = false;
+                        }
                         if ui
                             .button(
                                 self.text("表示・グリッド・対称定規…", "View, Grid and Symmetry…"),
@@ -775,6 +799,7 @@ impl EfudeApp {
                                 .checkbox(&mut open, pane.title(self.language_english))
                                 .clicked()
                             {
+                                self.panels_hidden = false;
                                 self.toggle_pane(pane);
                             }
                         }
@@ -782,6 +807,7 @@ impl EfudeApp {
                             .button(self.text("レイアウトを初期状態に戻す", "Reset Layout"))
                             .clicked()
                         {
+                            self.panels_hidden = false;
                             self.workspace = default_workspace();
                             ui.close_menu();
                         }
@@ -818,6 +844,13 @@ impl EfudeApp {
                         self.redo();
                     }
                     self.history_buttons = [undo.rect, redo.rect];
+                    if self.transparent_color {
+                        ui.colored_label(
+                            Color32::from_rgb(110, 220, 230),
+                            self.text("透明色", "Transparent"),
+                        )
+                        .on_hover_text("Shift+X");
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if self.history.is_dirty() {
                             ui.colored_label(
@@ -890,7 +923,14 @@ impl EfudeApp {
     }
 
     fn after_history_step(&mut self, selected: Option<u64>) {
-        if let Some(index) = selected.and_then(|id| self.layer_index(id)) {
+        let remaining = selected.and_then(|id| self.layer_index(id));
+        let focus = self.history.take_layer_focus(remaining.and(selected));
+        if let Some((id, mask)) = focus
+            && let Some(index) = self.layer_index(id)
+        {
+            self.selected_layer = index;
+            self.editing_mask = mask;
+        } else if let Some(index) = remaining {
             self.selected_layer = index;
         } else {
             self.selected_layer = self
@@ -1049,7 +1089,8 @@ impl EfudeApp {
                     _ => 2,
                 };
                 (self.brush_category == 0 || self.brush_category == cat)
-                    && (b.name.to_lowercase().contains(&query)
+                    && (query.is_empty()
+                        || b.name.to_lowercase().contains(&query)
                         || brush_label(&b.name, true).to_lowercase().contains(&query))
             })
             .map(|(i, _)| i)
@@ -1096,15 +1137,18 @@ impl EfudeApp {
         action: &mut Option<PresetAction>,
     ) {
         let english = self.language_english;
-        let row_height = if width < 170. { 26. } else { 32. };
-        let max_preview_width = (row_height - 2.) * PREVIEW_SIZE[0] as f32 / PREVIEW_SIZE[1] as f32;
-        let preview_width = (width * 0.37).clamp(36.0, max_preview_width);
+        let row_height = if !self.drawing_display.brush_samples {
+            22.
+        } else if width < 170. {
+            26.
+        } else {
+            32.
+        };
         let (rect, response) =
             ui.allocate_exact_size(Vec2::new(width, row_height), egui::Sense::click());
         if !ui.is_rect_visible(rect) && !response.context_menu_opened() {
             return;
         }
-        let texture = self.brush_preview(index, ctx);
         let selected = index == self.selected_brush;
         let painter = ui.painter();
         if selected {
@@ -1118,19 +1162,24 @@ impl EfudeApp {
         } else if response.hovered() {
             painter.rect_filled(rect, 8.0, Color32::from_rgb(40, 41, 50));
         }
-        let preview_height = preview_width * PREVIEW_SIZE[1] as f32 / PREVIEW_SIZE[0] as f32;
-        let preview = Rect::from_min_size(
-            Pos2::new(rect.left() + 8., rect.center().y - preview_height / 2.),
-            Vec2::new(preview_width, preview_height),
-        );
-        painter.image(
-            texture,
-            preview,
-            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-            Color32::WHITE,
-        );
+        let mut text_x = rect.left() + 8.;
+        if self.drawing_display.brush_samples {
+            let aspect = PREVIEW_SIZE[0] as f32 / PREVIEW_SIZE[1] as f32;
+            let preview_width = (width * 0.37).clamp(36.0, (row_height - 2.) * aspect);
+            let preview_height = preview_width / aspect;
+            let preview = Rect::from_min_size(
+                Pos2::new(text_x, rect.center().y - preview_height / 2.),
+                Vec2::new(preview_width, preview_height),
+            );
+            painter.image(
+                self.brush_preview(index, ctx),
+                preview,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+            text_x = preview.right() + 8.;
+        }
         let name = brush_label(&self.brushes[index].name, english);
-        let text_x = preview.right() + 8.;
         let color = if selected {
             Color32::WHITE
         } else {
@@ -1424,6 +1473,7 @@ fn localized_history_name(name: &str, english: bool) -> &str {
         ("レイヤー結合", "Merge layers"),
         ("レイヤーをすべて削除", "Delete all layers"),
         ("レイヤーを追加", "Add layer"),
+        ("レイヤーセットを追加", "Add layer set"),
         ("レイヤーを削除", "Delete layer"),
         ("レイヤーを移動", "Move layer"),
         ("キャンバスを編集", "Edit canvas"),
@@ -1466,25 +1516,32 @@ fn close_menu_on_click(ui: &mut egui::Ui) {
 fn brush_signature(brush: &Brush) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     brush.name.hash(&mut hasher);
-    format!(
-        "{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{}{}{}{}{}",
-        brush.kind,
+    std::mem::discriminant(&brush.kind).hash(&mut hasher);
+    for source in [
         brush.size_source,
         brush.opacity_source,
         brush.concentration_source,
         brush.mix_source,
         brush.dilution_source,
-        brush.bleed,
-        brush.mix.sample_range,
-        brush.antialias,
+    ] {
+        std::mem::discriminant(&source).hash(&mut hasher);
+    }
+    std::mem::discriminant(&brush.bleed).hash(&mut hasher);
+    std::mem::discriminant(&brush.mix.sample_range).hash(&mut hasher);
+    brush.antialias.hash(&mut hasher);
+    [
         brush.wet_edge_on,
         brush.settle,
         brush.grain_fixed,
-        brush.grain_random_rotation
-    )
+        brush.grain_random_rotation,
+        brush.grain_invert,
+        brush.grain_binary,
+        brush.follow_stroke_direction,
+    ]
     .hash(&mut hasher);
-    brush.follow_stroke_direction.hash(&mut hasher);
     for value in [
+        brush.speed_size,
+        brush.speed_opacity,
         brush.hue_jitter,
         brush.saturation_jitter,
         brush.brightness_jitter,
@@ -1522,7 +1579,6 @@ fn brush_signature(brush: &Brush) -> u64 {
             .map(|t| (t.width, t.height, t.coverage.len()))
             .hash(&mut hasher);
     }
-    brush.grain_fixed.hash(&mut hasher);
     hasher.finish()
 }
 
@@ -1606,6 +1662,23 @@ fn render_brush_preview(brush: &Brush) -> Vec<u8> {
 #[cfg(test)]
 mod preview_tests {
     use super::*;
+
+    #[test]
+    fn lightweight_brush_sample_tracks_dynamics_and_grain_changes() {
+        let mut brush = crate::default_presets().remove(0);
+        for change in [
+            |b: &mut Brush| b.speed_size += 0.3,
+            |b: &mut Brush| b.speed_opacity += 0.2,
+            |b: &mut Brush| b.grain_binary = !b.grain_binary,
+            |b: &mut Brush| b.grain_invert = !b.grain_invert,
+            |b: &mut Brush| b.antialias ^= 1,
+            |b: &mut Brush| b.grain_fixed = !b.grain_fixed,
+        ] {
+            let before = brush_signature(&brush);
+            change(&mut brush);
+            assert_ne!(before, brush_signature(&brush));
+        }
+    }
 
     #[test]
     fn paint_workflow_samples_show_each_brush_on_a_quiet_ground() {

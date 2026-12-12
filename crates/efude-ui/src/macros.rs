@@ -55,6 +55,8 @@ pub(crate) struct Saved {
     pub definition: Definition,
 }
 
+pub(super) const MAX_STEPS: usize = 200;
+
 pub(crate) struct Recording {
     pub document_id: u64,
     pub steps: Vec<Command>,
@@ -131,7 +133,7 @@ fn validate(definition: &Definition) -> Result<(), String> {
         || definition.name.trim().is_empty()
         || definition.name.chars().count() > 120
         || definition.steps.is_empty()
-        || definition.steps.len() > 200
+        || definition.steps.len() > MAX_STEPS
     {
         return Err("マクロの形式・名前・手順数が不正です".into());
     }
@@ -583,7 +585,7 @@ impl EfudeApp {
                     });
                 if ui
                     .add_enabled(
-                        editor.definition.steps.len() < 200,
+                        editor.definition.steps.len() < MAX_STEPS,
                         egui::Button::new(t("手順を追加", "Add step")),
                     )
                     .clicked()
@@ -801,7 +803,7 @@ impl EfudeApp {
         }) {
             id = recording.steps.pop().unwrap().id;
         }
-        if recording.steps.len() < 200 {
+        if recording.steps.len() < MAX_STEPS {
             recording.steps.push(Command { id, target, step });
         } else {
             self.status = "マクロは200手順までです".into();
@@ -986,6 +988,7 @@ impl EfudeApp {
         }
         self.commit_pending_guide_edit();
         let selected_before = self.selected_layer;
+        let previous_id = self.doc.layers[selected_before].id;
         let editing_mask_before = self.editing_mask;
         self.history.begin();
         self.macro_replaying = true;
@@ -1056,7 +1059,11 @@ impl EfudeApp {
         }
         self.macro_replaying = false;
         if result.is_ok() {
-            self.history.commit();
+            self.history.commit_layer_creation(
+                previous_id,
+                editing_mask_before,
+                self.doc.layers[self.selected_layer].id,
+            );
         } else {
             self.history.cancel(&mut self.doc);
             self.selected_layer = selected_before;
@@ -1210,6 +1217,86 @@ mod tests {
         assert_eq!(app.history.state_token(), state);
         assert!(!app.history.can_undo());
         assert!(app.editing_mask, "failed macro changed the painting target");
+    }
+
+    #[test]
+    fn lightweight_recorded_layer_set_replays_with_the_same_order_and_selection() {
+        for (set, active, expected) in [
+            (
+                layer_sets::LayerSet::Manga,
+                2,
+                vec!["Solid black", "Ink", "White ink"],
+            ),
+            (
+                layer_sets::LayerSet::Background,
+                1,
+                vec!["Distance", "Middle ground", "Foreground"],
+            ),
+            (
+                layer_sets::LayerSet::Color,
+                4,
+                vec!["Flats", "Shadows", "Light", "Line art"],
+            ),
+            (layer_sets::LayerSet::Light, 1, vec!["Shadows", "Light"]),
+        ] {
+            let mut app = EfudeApp::default();
+            app.doc = Document::new(8, 8);
+            app.language_english = true;
+            app.doc.layers[0].id = u64::MAX;
+            app.macro_recording = Some(Recording::new(&app));
+            app.add_layer_set(set);
+            let steps = app.macro_recording.take().unwrap().steps;
+            assert_eq!(app.selected_layer, active);
+            assert_eq!(
+                app.doc.layers[1..]
+                    .iter()
+                    .map(|l| l.name.as_str())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            let mut replay = EfudeApp::default();
+            replay.doc = Document::new(8, 8);
+            replay
+                .run_macro(&Definition {
+                    version: 2,
+                    name: "Set".into(),
+                    steps,
+                })
+                .unwrap();
+            assert_eq!(replay.selected_layer, active);
+            assert_eq!(replay.doc.layers.len(), expected.len() + 1);
+            assert_eq!(replay.history.undo_len(), 1);
+            for (a, b) in app.doc.layers[1..].iter().zip(&replay.doc.layers[1..]) {
+                assert_eq!((&a.name, a.blend, a.opacity), (&b.name, b.blend, b.opacity));
+            }
+            replay.undo();
+            assert_eq!(replay.selected_layer, 0);
+            replay.redo();
+            assert_eq!(replay.selected_layer, active);
+        }
+    }
+
+    #[test]
+    fn lightweight_layer_set_checks_capacity_before_adding_anything() {
+        let mut app = EfudeApp::default();
+        app.doc = Document::new(8, 8);
+        app.macro_recording = Some(Recording::new(&app));
+        for _ in 0..195 {
+            app.record_macro_creation(Step::NewRaster, 1, &[]);
+        }
+        app.add_layer_set(layer_sets::LayerSet::Manga);
+        assert_eq!(app.macro_recording.take().unwrap().steps.len(), 195);
+        assert_eq!(app.doc.layers.len(), 1);
+        app.doc
+            .layers
+            .extend((2..=1999).map(|i| efude_canvas::Layer::new(i, "x", 8, 8)));
+        app.add_layer_set(layer_sets::LayerSet::Light);
+        assert_eq!(app.doc.layers.len(), 1999);
+        assert!(!app.history.can_undo());
+        app.doc.layers.pop();
+        app.add_layer_set(layer_sets::LayerSet::Light);
+        assert_eq!(app.doc.layers.len(), 2000);
+        assert_eq!(app.history.undo_len(), 1);
     }
 
     #[test]

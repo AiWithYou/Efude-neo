@@ -1,6 +1,69 @@
 // SPDX-License-Identifier: MPL-2.0
 // SPDX-FileCopyrightText: 2026 AiWithYou
 use super::*;
+
+/// Ancestors of the current row, from the outermost folder down. The flag
+/// says whether the folder itself was hidden by an ancestor. Read its own
+/// expansion state after painting it so a click affects the next row.
+#[derive(Default)]
+struct FolderPath {
+    open: Vec<(usize, bool)>,
+}
+
+impl FolderPath {
+    fn visible_depth(&mut self, layers: &[efude_canvas::Layer], index: usize) -> Option<usize> {
+        let layer = &layers[index];
+        let hidden = if let Some(parent) = layer.parent_id {
+            while self
+                .open
+                .last()
+                .is_some_and(|&(i, _)| layers[i].id != parent)
+            {
+                self.open.pop();
+            }
+            let Some(&(i, hidden)) = self.open.last() else {
+                return Self::depth_by_id(layers, layer);
+            };
+            hidden || !layers[i].expanded
+        } else {
+            self.open.clear();
+            false
+        };
+        let depth = self.open.len();
+        if layer.kind == LayerKind::Folder {
+            self.open.push((index, hidden));
+        }
+        (!hidden).then_some(depth)
+    }
+
+    // A move may briefly put parents below children. The details row also
+    // revisits the selected layer after the traversal has left its folder.
+    fn depth_by_id(layers: &[efude_canvas::Layer], layer: &efude_canvas::Layer) -> Option<usize> {
+        let mut parent = layer.parent_id;
+        let mut depth = 0;
+        while let Some(p) = parent.and_then(|id| layers.iter().find(|l| l.id == id)) {
+            if !p.expanded {
+                return None;
+            }
+            depth += 1;
+            if depth == layers.len() || p.id == layer.id {
+                break;
+            }
+            parent = p.parent_id;
+        }
+        Some(depth)
+    }
+}
+
+fn sibling(layers: &[efude_canvas::Layer], index: usize, up: bool) -> Option<usize> {
+    let same_parent = |&i: &usize| layers[i].parent_id == layers[index].parent_id;
+    if up {
+        (index + 1..layers.len()).find(same_parent)
+    } else {
+        (0..index).rev().find(same_parent)
+    }
+}
+
 #[derive(Clone, Copy)]
 enum LayerAction {
     NewRaster,
@@ -139,6 +202,7 @@ impl EfudeApp {
                     .unwrap_or_default();
                 let mut rasterize = None;
                 self.layer_rows.clear();
+                let mut path = FolderPath::default();
                 let mut context_action = None;
                 for row_index in (0..layer_count)
                     .rev()
@@ -147,37 +211,9 @@ impl EfudeApp {
                 {
                     let details = row_index.is_none();
                     let i = row_index.unwrap_or(self.selected_layer);
-                    let mut parent = self.doc.layers[i].parent_id;
-                    let mut depth = 0usize;
-                    let mut hidden = false;
-                    let mut traversed = 0;
-                    while let Some(pid) = parent {
-                        traversed += 1;
-                        if traversed > self.doc.layers.len() {
-                            break;
-                        }
-                        if let Some((pi, p)) = self
-                            .doc
-                            .layers
-                            .iter()
-                            .enumerate()
-                            .find(|(_, l)| l.id == pid)
-                        {
-                            depth += 1;
-                            if !p.expanded {
-                                hidden = true;
-                            }
-                            parent = p.parent_id;
-                            if pi == i {
-                                break;
-                            }
-                        } else {
-                            break;
-                        }
-                    }
-                    if hidden {
+                    let Some(depth) = path.visible_depth(&self.doc.layers, i) else {
                         continue;
-                    }
+                    };
                     if !details
                         && !ui.is_rect_visible(Rect::from_min_size(
                             ui.next_widget_position(),
@@ -191,11 +227,12 @@ impl EfudeApp {
                         self.layer_rows.push((self.doc.layers[i].id, row));
                         continue;
                     }
-                    let has_children = self
-                        .doc
-                        .layers
-                        .iter()
-                        .any(|child| child.parent_id == Some(self.doc.layers[i].id));
+                    let has_children = self.doc.layers[i].kind == LayerKind::Folder
+                        && self
+                            .doc
+                            .layers
+                            .iter()
+                            .any(|child| child.parent_id == Some(self.doc.layers[i].id));
                     let layer_id = self.doc.layers[i].id;
                     let property_before = self.doc.layers[i].property_state();
                     let macro_before = if self.macro_recording.is_some() {
@@ -209,59 +246,7 @@ impl EfudeApp {
                     } else {
                         None
                     };
-                    let parent_id = self.doc.layers[i].parent_id;
-                    let mut descendants = vec![layer_id];
-                    let mut descendant_cursor = 0;
-                    while descendant_cursor < descendants.len() {
-                        let ancestor = descendants[descendant_cursor];
-                        let children = self
-                            .doc
-                            .layers
-                            .iter()
-                            .filter(|candidate| candidate.parent_id == Some(ancestor))
-                            .map(|candidate| candidate.id)
-                            .filter(|child| !descendants.contains(child))
-                            .collect::<Vec<_>>();
-                        descendants.extend(children);
-                        descendant_cursor += 1;
-                    }
-                    let parent_name = parent_id
-                        .and_then(|id| {
-                            self.doc
-                                .layers
-                                .iter()
-                                .find(|layer| layer.id == id)
-                                .map(|layer| layer.name.clone())
-                        })
-                        .unwrap_or_else(|| {
-                            if english {
-                                "Top Level".into()
-                            } else {
-                                "最上位".into()
-                            }
-                        });
-                    let folder_options = self
-                        .doc
-                        .layers
-                        .iter()
-                        .filter(|candidate| {
-                            candidate.kind == LayerKind::Folder
-                                && !descendants.contains(&candidate.id)
-                        })
-                        .map(|candidate| (candidate.id, candidate.name.clone()))
-                        .collect::<Vec<_>>();
-                    let siblings = self
-                        .doc
-                        .layers
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(index, layer)| {
-                            (layer.parent_id == parent_id).then_some(index)
-                        })
-                        .collect::<Vec<_>>();
-                    let move_up_target = siblings.iter().copied().find(|index| *index > i);
-                    let move_down_target = siblings.iter().copied().rev().find(|index| *index < i);
-                    let mut move_to = None;
+                    let mut move_up = None;
                     let mut select_layer = false;
                     let mut thumbnail_target = None;
                     let mut change_mask = None;
@@ -547,7 +532,7 @@ impl EfudeApp {
                                     Stroke::NONE,
                                 ));
                                 if arrow.clicked() {
-                                    move_to = if up { move_up_target } else { move_down_target };
+                                    move_up = Some(up);
                                     clicked_control = true;
                                 }
                             }
@@ -634,6 +619,13 @@ impl EfudeApp {
                                 }
                             });
                         } else if i == self.selected_layer {
+                            // Prepare parent choices only when the details menu opens.
+                            let parent_id = l.parent_id;
+                            let top = if english { "Top Level" } else { "最上位" };
+                            let parent_name = parent_id
+                                .and_then(|id| self.doc.layers.iter().find(|l| l.id == id))
+                                .map_or(top, |l| l.name.as_str())
+                                .to_owned();
                             egui::Frame::new()
                                 .fill(Color32::from_rgb(34, 35, 42))
                                 .corner_radius(7.0)
@@ -641,36 +633,48 @@ impl EfudeApp {
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
                                         ui.label(if english { "Name" } else { "名前" });
-                                        ui.text_edit_singleline(&mut l.name);
+                                        ui.text_edit_singleline(&mut self.doc.layers[i].name);
                                     });
-                                    egui::ComboBox::from_label(if english {
-                                        "Parent Folder"
-                                    } else {
-                                        "親フォルダー"
-                                    })
-                                    .selected_text(parent_name)
-                                    .show_ui(ui, |ui| {
-                                        if ui
-                                            .selectable_label(
-                                                l.parent_id.is_none(),
-                                                if english { "Top Level" } else { "最上位" },
-                                            )
-                                            .clicked()
-                                        {
-                                            change_parent = Some(None);
-                                        }
-                                        for (folder_id, folder_name) in &folder_options {
-                                            if ui
-                                                .selectable_label(
-                                                    l.parent_id == Some(*folder_id),
-                                                    folder_name,
-                                                )
-                                                .clicked()
-                                            {
-                                                change_parent = Some(Some(*folder_id));
-                                            }
-                                        }
+                                    ui.horizontal(|ui| {
+                                        ui.label(if english {
+                                            "Parent Folder"
+                                        } else {
+                                            "親フォルダー"
+                                        });
+                                        egui::ComboBox::from_id_salt("layer-parent")
+                                            .width(ui.available_width())
+                                            .truncate()
+                                            .selected_text(&parent_name)
+                                            .show_ui(ui, |ui| {
+                                                if ui
+                                                    .selectable_label(parent_id.is_none(), top)
+                                                    .clicked()
+                                                {
+                                                    change_parent = Some(None);
+                                                }
+                                                let subtree = efude_canvas::subtree_ids(
+                                                    &self.doc.layers,
+                                                    layer_id,
+                                                );
+                                                for folder in self.doc.layers.iter().filter(|l| {
+                                                    l.kind == LayerKind::Folder
+                                                        && !subtree.contains(&l.id)
+                                                }) {
+                                                    if ui
+                                                        .selectable_label(
+                                                            parent_id == Some(folder.id),
+                                                            &folder.name,
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        change_parent = Some(Some(folder.id));
+                                                    }
+                                                }
+                                            })
+                                            .response
+                                            .on_hover_text(parent_name);
                                     });
+                                    let l = &mut self.doc.layers[i];
                                     ui.checkbox(
                                         &mut l.linear_blend,
                                         if english {
@@ -727,7 +731,7 @@ impl EfudeApp {
                                                 "マスクを編集"
                                             },
                                         );
-                                        ui.horizontal(|ui| {
+                                        ui.horizontal_wrapped(|ui| {
                                             if ui
                                                 .button(if english {
                                                     "Invert Mask"
@@ -815,7 +819,7 @@ impl EfudeApp {
                             self.record_macro_step(step, layer_id);
                         }
                     }
-                    if let Some(j) = move_to {
+                    if let Some(j) = move_up.and_then(|up| sibling(&self.doc.layers, i, up)) {
                         let selected_id = self.doc.layers[self.selected_layer].id;
                         if let Some(new_index) =
                             self.history.move_layer_subtree(&mut self.doc.layers, i, j)
@@ -1040,6 +1044,9 @@ impl EfudeApp {
                 self.run_layer_action(action);
                 ui.close_menu();
             }
+            if matches!(action, NewFolder) {
+                self.layer_set_menu(ui);
+            }
         }
     }
     fn run_layer_action(&mut self, action: LayerAction) {
@@ -1097,28 +1104,33 @@ impl EfudeApp {
         let before = l.property_state();
         let (opacity, blend, id) = (l.opacity, l.blend, l.id);
         let width = ui.available_width();
-        ui.horizontal_wrapped(|ui| {
+        ui.horizontal(|ui| {
             let combo_width = (width * 0.37).clamp(56., 120.);
             let show_label = width >= 310.;
-            ui.spacing_mut().slider_width =
-                (width - combo_width - if show_label { 122. } else { 60. }).clamp(32., 160.);
-            egui::ComboBox::from_id_salt("layer-blend")
-                .width(combo_width)
-                .truncate()
-                .selected_text(blend_mode_name(l.blend, english))
-                .show_ui(ui, |ui| {
-                    for mode in BLEND_MODES {
-                        ui.selectable_value(&mut l.blend, mode, blend_mode_name(mode, english));
-                    }
-                })
-                .response
-                .on_hover_text(if english {
-                    "Blend mode"
-                } else {
-                    "合成モード"
-                });
+            ui.allocate_ui(Vec2::new(combo_width, ui.spacing().interact_size.y), |ui| {
+                egui::ComboBox::from_id_salt("layer-blend")
+                    .width(combo_width)
+                    .truncate()
+                    .selected_text(blend_mode_name(l.blend, english))
+                    .show_ui(ui, |ui| {
+                        for mode in BLEND_MODES {
+                            ui.selectable_value(&mut l.blend, mode, blend_mode_name(mode, english));
+                        }
+                    })
+                    .response
+                    .on_hover_ui(|ui| {
+                        ui.label(if english {
+                            "Blend mode"
+                        } else {
+                            "合成モード"
+                        });
+                        ui.label(blend_mode_name(l.blend, english));
+                    });
+            });
 
             let opacity_label = if english { "Opacity" } else { "不透明度" };
+            ui.spacing_mut().slider_width =
+                (ui.available_width() - if show_label { 122. } else { 58. }).clamp(24., 160.);
             ui.add(crate::layout::percentage_slider(
                 &mut l.opacity,
                 0.,
@@ -1145,20 +1157,23 @@ impl EfudeApp {
             ] {
                 ui.toggle_value(value, if english { en } else { ja });
             }
-            ui.add_enabled_ui(l.kind == LayerKind::Raster, |ui| {
-                if ui
-                    .selectable_label(
-                        l.layer_color.is_some(),
-                        if english { "Tint" } else { "着色" },
-                    )
-                    .clicked()
-                {
-                    l.layer_color = l.layer_color.is_none().then_some([88, 140, 220]);
-                }
-                if let Some(rgb) = &mut l.layer_color {
-                    ui.color_edit_button_srgb(rgb);
-                }
-            });
+            // Keep both tint controls in the wrapping row. A nested UI can
+            // expand past its right edge and push the move buttons off screen.
+            if l.kind != LayerKind::Raster {
+                ui.disable();
+            }
+            if ui
+                .selectable_label(
+                    l.layer_color.is_some(),
+                    if english { "Tint" } else { "着色" },
+                )
+                .clicked()
+            {
+                l.layer_color = l.layer_color.is_none().then_some([88, 140, 220]);
+            }
+            if let Some(rgb) = &mut l.layer_color {
+                ui.color_edit_button_srgb(rgb);
+            }
         });
         self.history
             .record_layer_properties(l.id, before, l.property_state());
@@ -1248,6 +1263,78 @@ impl EfudeApp {
 mod tests {
     use super::*;
     #[test]
+    fn lightweight_folder_depth_follows_collapse_and_out_of_order_parents() {
+        let mut layers: Vec<_> = (1..=7)
+            .map(|id| efude_canvas::Layer::new(id, "Layer", 8, 8))
+            .collect();
+        for (i, parent) in [None, Some(5), Some(4), Some(5), None, Some(7), None]
+            .into_iter()
+            .enumerate()
+        {
+            layers[i].parent_id = parent;
+        }
+        for i in [3, 4, 6] {
+            layers[i].kind = LayerKind::Folder;
+            layers[i].expanded = true;
+        }
+        let mut path = FolderPath::default();
+        let depths = |path: &mut FolderPath, layers: &[efude_canvas::Layer]| {
+            (0..layers.len())
+                .rev()
+                .map(|i| path.visible_depth(layers, i))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            depths(&mut path, &layers),
+            [
+                Some(0),
+                Some(1),
+                Some(0),
+                Some(1),
+                Some(2),
+                Some(1),
+                Some(0)
+            ]
+        );
+        assert_eq!(path.visible_depth(&layers, 4), Some(0));
+        layers[4].expanded = false;
+        for i in (1..4).rev() {
+            assert_eq!(path.visible_depth(&layers, i), None);
+        }
+        assert_eq!(path.visible_depth(&layers, 0), Some(0));
+        // Parent below its children until the history transaction is committed.
+        layers.swap(1, 4);
+        assert_eq!(path.visible_depth(&layers, 2), None);
+        layers[1].expanded = true;
+        assert_eq!(path.visible_depth(&layers, 2), Some(2));
+        layers[1].parent_id = Some(4);
+        assert!(
+            path.visible_depth(&layers, 2)
+                .is_some_and(|depth| depth <= layers.len())
+        );
+    }
+
+    #[test]
+    fn lightweight_move_arrows_skip_nested_children_and_other_folders() {
+        let mut layers: Vec<_> = (1..=6)
+            .map(|id| efude_canvas::Layer::new(id, "L", 4, 4))
+            .collect();
+        layers[0].parent_id = Some(4);
+        layers[1].parent_id = Some(3);
+        layers[2].kind = LayerKind::Folder;
+        layers[2].parent_id = Some(4);
+        layers[3].kind = LayerKind::Folder;
+        layers[4].parent_id = Some(6);
+        layers[5].kind = LayerKind::Folder;
+        assert_eq!(sibling(&layers, 0, true), Some(2));
+        assert_eq!(sibling(&layers, 2, false), Some(0));
+        assert_eq!(sibling(&layers, 3, true), Some(5));
+        assert_eq!(sibling(&layers, 1, false), None);
+        assert_eq!(sibling(&layers, 5, true), None);
+        assert_eq!(sibling(&layers, 0, false), None);
+    }
+
+    #[test]
     fn stage5_vector_and_folder_properties_are_disabled() {
         let mut app = EfudeApp::default();
         app.add_vector_layer();
@@ -1295,6 +1382,48 @@ mod tests {
         app.switch_tab(0);
         assert_eq!(app.doc.layers.len(), 2);
     }
+    #[test]
+    fn lightweight_layer_rows_and_tint_wrap_inside_a_narrow_dock() {
+        let mut app = EfudeApp::default();
+        app.doc = Document::new(16, 16);
+        let mut folder = efude_canvas::Layer::new(2, "Parent folder ".repeat(10), 16, 16);
+        folder.kind = LayerKind::Folder;
+        app.doc.layers[0].parent_id = Some(folder.id);
+        app.doc.layers[0].mask = Some(efude_canvas::TilePixels::new(16, 16));
+        app.doc.layers.push(folder);
+        let ctx = egui::Context::default();
+        crate::layout::apply_theme(&ctx);
+        EfudeApp::install_system_font(&ctx);
+        for english in [false, true] {
+            app.language_english = english;
+            for (tint, blend, opacity) in [
+                (None, BlendMode::Normal, 1.),
+                (Some([88, 140, 220]), BlendMode::ColorDodge, 0.835),
+            ] {
+                app.doc.layers[0].layer_color = tint;
+                app.doc.layers[0].blend = blend;
+                app.doc.layers[0].opacity = opacity;
+                for width in [205., 164., 184., 192., 210., 232., 252., 275., 310., 352.] {
+                    let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            let rect = Rect::from_min_size(ui.cursor().min, Vec2::new(width, 480.));
+                            let mut panel = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                            app.layers_ui(&mut panel, ctx);
+                            let row = app.layer_rows[0].1;
+                            assert!(
+                                panel.min_rect().right() <= rect.right() + 0.5
+                                    && row.right() <= rect.right() + 0.5,
+                                "width {width}, English {english}, tint {tint:?}, used {}, row {}",
+                                panel.min_rect().width(),
+                                row.width()
+                            );
+                        });
+                    });
+                }
+            }
+        }
+    }
+
     #[test]
     fn stage3_layer_controls_fit_the_default_dock_width() {
         let mut app = EfudeApp::default();

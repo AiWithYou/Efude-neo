@@ -431,36 +431,69 @@ pub fn downsample_half_into(
     target_width: u32,
     target_height: u32,
 ) {
-    static LINEAR: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
-    let linear = LINEAR.get_or_init(|| std::array::from_fn(|i| srgb_to_linear(i as f32 / 255.0)));
+    downsample_half_strided(
+        src,
+        width,
+        (width, height),
+        (x0, y0),
+        target,
+        (target_width, target_height),
+    );
+}
+
+/// Like [`downsample_half_into`], reading a rectangle directly out of a larger
+/// RGBA image. `src` starts at the first pixel of the rectangle. `stride` is
+/// the distance between source rows in pixels. Returns the changed half-open
+/// bounds in the target, or `None` if no pixels were written.
+pub fn downsample_half_strided(
+    src: &[u8],
+    stride: u32,
+    (width, height): (u32, u32),
+    (x0, y0): (u32, u32),
+    target: &mut [u8],
+    (target_width, target_height): (u32, u32),
+) -> Option<[u32; 4]> {
     let (tx0, ty0) = (x0 / 2, y0 / 2);
     let tx1 = (x0 + width).div_ceil(2).min(target_width);
     let ty1 = (y0 + height).div_ceil(2).min(target_height);
+    if width == 0 || height == 0 || tx0 >= tx1 || ty0 >= ty1 {
+        return None;
+    }
+    static LINEAR: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    let linear = LINEAR.get_or_init(|| std::array::from_fn(|i| srgb_to_linear(i as f32 / 255.0)));
+    let src = src.as_chunks::<4>().0;
+    let target = target.as_chunks_mut::<4>().0;
+    let row = |y: u32| {
+        let start = y.saturating_sub(y0).min(height - 1) as usize * stride as usize;
+        &src[start..start + width as usize]
+    };
     for ty in ty0..ty1 {
+        let top = row(ty * 2);
+        let bottom = row(ty * 2 + 1);
         for tx in tx0..tx1 {
-            let mut sum = [0.0f32; 4];
-            for dy in 0..2 {
-                for dx in 0..2 {
-                    let sx = (tx * 2 + dx).saturating_sub(x0).min(width - 1);
-                    let sy = (ty * 2 + dy).saturating_sub(y0).min(height - 1);
-                    let i = ((sy * width + sx) * 4) as usize;
-                    for c in 0..3 {
-                        sum[c] += linear[src[i + c] as usize];
-                    }
-                    sum[3] += src[i + 3] as f32;
-                }
+            let left = (tx * 2).saturating_sub(x0).min(width - 1) as usize;
+            let right = (tx * 2 + 1).saturating_sub(x0).min(width - 1) as usize;
+            let [a, b, c, d] = [top[left], top[right], bottom[left], bottom[right]];
+            let pixel = &mut target[(ty * target_width + tx) as usize];
+            if a == b && a == c && a == d {
+                *pixel = a;
+                continue;
             }
-            let o = ((ty * target_width + tx) * 4) as usize;
-            for c in 0..3 {
-                target[o + c] = (linear_to_srgb(sum[c] * 0.25) * 255.0)
+            for k in 0..3 {
+                let sum = linear[a[k] as usize]
+                    + linear[b[k] as usize]
+                    + linear[c[k] as usize]
+                    + linear[d[k] as usize];
+                pixel[k] = (linear_to_srgb(sum * 0.25) * 255.0)
                     .round()
                     .clamp(0.0, 255.0) as u8;
             }
-            target[o + 3] = (sum[3] * 0.25).round() as u8;
+            let alpha = a[3] as u16 + b[3] as u16 + c[3] as u16 + d[3] as u16;
+            pixel[3] = ((alpha + 2) / 4) as u8;
         }
     }
+    Some([tx0, ty0, tx1, ty1])
 }
-
 fn srgb_to_linear(value: f32) -> f32 {
     if value <= 0.04045 {
         value / 12.92
@@ -772,8 +805,34 @@ pub fn layer_tree_order(layers: &[Layer]) -> Vec<u64> {
     }
     order
 }
+/// Read the stack as the panel shows it, top to bottom. An already ordered
+/// child can only belong to a folder still open on the current path.
+/// Flat documents need no allocations. Fall back to the full ordering
+/// rules for missing parents, loops and moves between folders.
+fn layers_already_ordered(layers: &[Layer]) -> bool {
+    let mut folders = Vec::new();
+    for layer in layers.iter().rev() {
+        if let Some(parent) = layer.parent_id {
+            while folders.last() != Some(&parent) {
+                if folders.pop().is_none() {
+                    return false;
+                }
+            }
+        } else {
+            folders.clear();
+        }
+        if layer.kind == LayerKind::Folder {
+            folders.push(layer.id);
+        }
+    }
+    true
+}
+
 /// Puts the layers in `layer_tree_order` (for documents just opened).
 pub fn tidy_layer_order(layers: &mut Vec<Layer>) -> bool {
+    if layers_already_ordered(layers) {
+        return false;
+    }
     let order = layer_tree_order(layers);
     if layers
         .iter()
@@ -886,6 +945,8 @@ pub struct History {
     document_id: u64,
     content_revision: u64,
     selection_update: Option<(bool, Vec<u8>)>,
+    // Source id, destination id, and whether to edit the destination's mask.
+    layer_focus_update: Option<(u64, u64, bool)>,
     error: Option<String>,
 }
 static HISTORY_STATE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -915,6 +976,7 @@ impl Default for History {
             document_id,
             content_revision: 0,
             selection_update: None,
+            layer_focus_update: None,
             error: None,
         }
     }
@@ -979,6 +1041,11 @@ enum HistoryEntry {
         after: Option<String>,
     },
     Guide(Option<GuideImage>),
+    LayerFocus {
+        previous: u64,
+        previous_mask: bool,
+        created: u64,
+    },
 }
 type TileSnapshot = (u64, u8, u32, u32, Option<Arc<Vec<u8>>>);
 impl HistoryEntry {
@@ -986,7 +1053,7 @@ impl HistoryEntry {
         match self {
             Self::Batch(entries) => entries.first().map_or("編集", Self::label),
             Self::Tiles(_) => "描画",
-            Self::Insert { .. } => "レイヤーを追加",
+            Self::Insert { .. } | Self::LayerFocus { .. } => "レイヤーを追加",
             Self::Delete { .. } => "レイヤーを削除",
             Self::Move { .. } | Self::Order { .. } => "レイヤーを移動",
             Self::DocumentState { .. } => "キャンバスを編集",
@@ -1123,6 +1190,20 @@ impl History {
     }
     pub fn commit_labeled(&mut self, label: impl Into<String>) {
         self.set_next_label(label);
+        self.commit();
+    }
+    /// Finish a batch that may have left a newly inserted layer selected.
+    /// The focus hint travels with the inserts, including when spilled to disk.
+    pub fn commit_layer_creation(&mut self, previous: u64, previous_mask: bool, selected: u64) {
+        if self.pending.iter().any(
+            |entry| matches!(entry, HistoryEntry::Insert { layer, .. } if layer.id == selected),
+        ) {
+            self.pending.push(HistoryEntry::LayerFocus {
+                previous,
+                previous_mask,
+                created: selected,
+            });
+        }
         self.commit();
     }
     /// Operation names, oldest first, including spilled entries.
@@ -1341,7 +1422,7 @@ impl History {
     /// layer panel shows them, so the picture stacks like the panel. The
     /// change joins the last undo step (the one that moved the layers).
     pub fn tidy_layer_tree(&mut self, layers: &mut Vec<Layer>) -> bool {
-        if self.active {
+        if self.active || layers_already_ordered(layers) {
             return false;
         }
         let before = layers.iter().map(|layer| layer.id).collect::<Vec<_>>();
@@ -1521,7 +1602,7 @@ impl History {
             HistoryEntry::Order { before, after } => 32usize
                 .saturating_add(before.len().saturating_mul(8))
                 .saturating_add(after.len().saturating_mul(8)),
-            HistoryEntry::Move { .. } => 32,
+            HistoryEntry::Move { .. } | HistoryEntry::LayerFocus { .. } => 32,
             HistoryEntry::Properties { .. } => 256,
             HistoryEntry::Selection { before, after, .. } => 2usize
                 .saturating_add(before.len())
@@ -1587,7 +1668,7 @@ impl History {
     }
     fn changes_document(entry: &HistoryEntry) -> bool {
         match entry {
-            HistoryEntry::Selection { .. } => false,
+            HistoryEntry::Selection { .. } | HistoryEntry::LayerFocus { .. } => false,
             HistoryEntry::Batch(entries) => entries.iter().any(Self::changes_document),
             _ => true,
         }
@@ -1596,6 +1677,7 @@ impl History {
         match entry {
             HistoryEntry::Guide(_)
             | HistoryEntry::Selection { .. }
+            | HistoryEntry::LayerFocus { .. }
             | HistoryEntry::Metadata { .. } => false,
             HistoryEntry::Batch(entries) => entries.iter().any(Self::changes_artwork),
             _ => true,
@@ -1791,6 +1873,7 @@ impl History {
     }
     pub fn undo_document(&mut self, doc: &mut Document) {
         self.selection_update = None;
+        self.layer_focus_update = None;
         if let Some(entry) = self.pop_undo_entry() {
             self.redo_names
                 .push(self.undo_names.pop().unwrap_or_default());
@@ -1831,6 +1914,7 @@ impl History {
     }
     pub fn redo_document(&mut self, doc: &mut Document) {
         self.selection_update = None;
+        self.layer_focus_update = None;
         if let Some(entry) = self.pop_redo_entry() {
             self.undo_names
                 .push(self.redo_names.pop().unwrap_or_default());
@@ -1851,6 +1935,12 @@ impl History {
     pub fn take_selection_update(&mut self) -> Option<(bool, Vec<u8>)> {
         self.selection_update.take()
     }
+    /// Restore the target layer and mask unless the user picked another
+    /// surviving layer in the meantime. Pass None if the selection vanished.
+    pub fn take_layer_focus(&mut self, surviving: Option<u64>) -> Option<(u64, bool)> {
+        let (from, to, mask) = self.layer_focus_update.take()?;
+        (surviving.is_none() || surviving == Some(from)).then_some((to, mask))
+    }
     fn collect_history_changes(
         entry: &HistoryEntry,
         tiles: &mut std::collections::HashSet<(u32, u32)>,
@@ -1865,7 +1955,9 @@ impl History {
                     Self::collect_history_changes(item, tiles, full_redraw);
                 }
             }
-            HistoryEntry::Selection { .. } | HistoryEntry::Metadata { .. } => {}
+            HistoryEntry::Selection { .. }
+            | HistoryEntry::LayerFocus { .. }
+            | HistoryEntry::Metadata { .. } => {}
             _ => *full_redraw = true,
         }
     }
@@ -2049,6 +2141,18 @@ impl History {
                     layer.mask = if undo { before.clone() } else { after.clone() };
                 }
                 HistoryEntry::Mask { id, before, after }
+            }
+            HistoryEntry::LayerFocus {
+                previous,
+                previous_mask,
+                created,
+            } => {
+                self.layer_focus_update = Some(if undo {
+                    (created, previous, previous_mask)
+                } else {
+                    (previous, created, false)
+                });
+                entry
             }
             HistoryEntry::Metadata { key, before, after } => {
                 match if undo { &before } else { &after } {
@@ -4349,6 +4453,48 @@ mod accuracy_tests {
     }
 
     #[test]
+    fn strided_halving_keeps_padding_out_and_marks_only_the_updated_area() {
+        let mut pixels = vec![255u8; 11 * 5 * 4];
+        for y in 0..5 {
+            for x in 0..7 {
+                let offset = (11 * y + x) * 4;
+                let v = (y * 40 + x * 5) as u8;
+                pixels[offset..offset + 4].copy_from_slice(&[v, 255 - v, 9, v]);
+            }
+        }
+        let mut out = vec![81; 8 * 6 * 4];
+        let dirty = downsample_half_strided(&pixels, 11, (7, 5), (4, 2), &mut out, (8, 6));
+        assert_eq!(dirty, Some([2, 1, 6, 4]));
+        for (i, rgba) in out.as_chunks::<4>().0.iter().enumerate() {
+            let (x, y) = (i % 8, i / 8);
+            if (2..6).contains(&x) && (1..4).contains(&y) {
+                let value = ((y - 1) * 80 + (x - 2) * 10) as u8;
+                assert_eq!(rgba[2], 9);
+                assert_eq!(
+                    rgba[3],
+                    value + if y == 3 { 0 } else { 20 } + if x == 5 { 0 } else { 3 }
+                );
+            } else {
+                assert_eq!(rgba, &[81; 4]);
+            }
+        }
+        assert_eq!(
+            downsample_half_strided(&[], 0, (0, 0), (0, 0), &mut out, (8, 6)),
+            None
+        );
+    }
+
+    #[test]
+    fn all_uniform_channels_survive_halving_with_alpha() {
+        for v in 0..=255u8 {
+            let pixel = [v, 255 - v, v.rotate_left(2), v];
+            let mut output = [0; 4];
+            downsample_half_into(&pixel.repeat(4), 2, 2, 0, 0, &mut output, 1, 1);
+            assert_eq!(output, pixel);
+        }
+    }
+
+    #[test]
     fn halving_keeps_flat_colours_and_averages_in_linear_light() {
         // A flat colour stays exactly the same at every level.
         let flat = [123u8, 45, 200, 255].repeat(16);
@@ -4483,6 +4629,35 @@ mod layer_tree_tests {
     }
 
     #[test]
+    fn ordered_folder_fast_path_agrees_with_full_ordering() {
+        let mut stack = vec![
+            layer(1, Some(3), false),
+            layer(2, Some(3), false),
+            layer(3, Some(4), true),
+            layer(4, None, true),
+            layer(5, None, false),
+        ];
+        assert!(layers_already_ordered(&stack));
+        stack.swap(1, 4);
+        assert!(!layers_already_ordered(&stack));
+        // Exercise every parent assignment in a small forest. Invalid links
+        // and loops must fall back to the full ordering logic.
+        for mut code in 0..6_u32.pow(5) {
+            for l in &mut stack {
+                l.kind = LayerKind::Folder;
+                let parent = code % 6;
+                l.parent_id = (parent != 0).then_some(u64::from(parent));
+                code /= 6;
+            }
+            if layers_already_ordered(&stack) {
+                assert_eq!(ids(&stack), layer_tree_order(&stack));
+            }
+        }
+        stack[0].parent_id = Some(100);
+        assert!(!layers_already_ordered(&stack));
+    }
+
+    #[test]
     fn tidying_joins_the_last_undo_step() {
         let mut doc = Document::new(8, 8);
         doc.layers = vec![layer(1, None, false), layer(2, None, true)];
@@ -4495,6 +4670,32 @@ mod layer_tree_tests {
         history.redo_document(&mut doc);
         assert_eq!(ids(&doc.layers), vec![1, 3, 2]);
         assert!(!history.tidy_layer_tree(&mut doc.layers));
+    }
+
+    #[test]
+    fn layer_set_focus_survives_spill_in_both_directions() {
+        let mut doc = Document::new(8, 8);
+        let mut history = History::default();
+        history.begin();
+        history.insert_layer(&mut doc.layers, 1, layer(2, None, false));
+        history.insert_layer(&mut doc.layers, 2, layer(3, None, false));
+        history.commit_layer_creation(1, false, 2);
+        let entry = history.undo.pop().unwrap();
+        history
+            .undo_spills
+            .push(History::spill_path(&entry).unwrap());
+        history.undo_bytes = 0;
+        history.undo_document(&mut doc);
+        assert_eq!(history.take_layer_focus(None), Some((1, false)));
+        let entry = history.redo.pop().unwrap();
+        history
+            .redo_spills
+            .push(History::spill_path(&entry).unwrap());
+        history.redo_bytes = 0;
+        history.redo_document(&mut doc);
+        assert_eq!(history.take_layer_focus(Some(1)), Some((2, false)));
+        assert_eq!(history.take_layer_focus(Some(1)), None);
+        assert_eq!(ids(&doc.layers), [1, 2, 3]);
     }
 
     #[test]

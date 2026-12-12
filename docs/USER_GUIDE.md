@@ -23,7 +23,26 @@ Use the Windows MSI to install Efude through the setup wizard. The portable ZIP 
 
 The in-app Help window describes the current shortcuts. Change tool shortcuts in File → Preferences → Shortcut Settings. Undo and redo include drawing and supported layer or selection edits.
 
+## Layer sets
+
+Under **File → New…**, choose a **Layer set**. The dialog starts with **Single layer** and remembers the last set you used to create a canvas. **Layer → Add layer set** inserts a set above the selected layer in the same folder. Undo immediately after adding a set to return to the layer or mask you were editing. Redo selects the starting layer of the set again. Each layer starts empty. You can rename, reorder and edit the layers independently.
+
+| Set | Layers from bottom to top | Start on |
+| --- | --- | --- |
+| Color illustration | Flats, Shadows, Light, Line art | Line art |
+| Manga | Solid black, Ink, White ink | Ink |
+| Background | Distance, Middle ground, Foreground | Distance |
+| Shadows and light | Shadows, Light | Shadows |
+
+The Shadows layer uses Multiply at 40% opacity. The Light layer uses Screen at 60%. All other layers use Normal at 100%. The Manga set prepares drawing layers only. Use the Manga menu to create a page with trim and bleed.
+
+When you add a set while recording a macro, the macro stores separate steps for creating, naming and setting the blend mode and opacity of each layer. A set that would exceed 2,000 layers or 200 recorded steps is skipped in full.
+
 ## Brush and canvas controls
+
+- Press **Tab** or choose **View → Hide panels** to give the canvas more room. The menu and document tabs stay available. Press Tab again to restore your layout. **Ctrl+Tab** still switches documents. Text fields keep Tab for moving between controls. The temporary view is reset on restart.
+- **Shift+X** toggles transparent color so you can erase with the current brush tip. Press it again to paint with the same color.
+- Under **File → Preferences → Drawing display**, you can switch off brush samples, moving selection dashes and the cyan stabilization guide separately. With samples off, the brush list shows more names and skips painting sample strokes. Static selection edges do not request animation frames.
 
 - Freehand stabilization and pull distance do not alter a ruler’s constructed path.
 - The ten starting presets are Liner, Grain Pencil, Flat Brush, Wet Watercolor, Airbrush, Edge Blur, Smudge, Eraser, Blender and Pixel Pen. Blur, smudge, eraser and blender samples show the effect on a painted edge.
@@ -92,7 +111,9 @@ The in-app Help window describes the current shortcuts. Change tool shortcuts in
 
 ## Finishing check
 
-**Edit → Finishing check…** highlights small transparent holes, isolated marks and drawing outside the chosen finishing area. Select the drawing layers and choose the whole canvas, manga trim or a custom rectangle. Adjust the transparency threshold and maximum hole/mark areas, then run the check. Exclude opaque background layers when looking for holes. Click a candidate to zoom in; ignore intentional dots or bleed. The artwork and Undo history are unchanged. After editing, run the check again.
+**Edit → Finishing check…** highlights small transparent holes, isolated marks and drawing outside the finishing area. Choose the layers or click **Use selected layer** to check the current layer or the layers inside a folder. The list follows the Layers panel from top to bottom. Hover over a long name to see it in full. Exclude opaque backgrounds when looking for holes. Choose the whole canvas, manga trim or a custom rectangle. Adjust the alpha threshold and maximum areas, then click **Check**.
+
+Filter by kind to review up to 500 matches of each kind. **All** shows the first 500 matches across kinds. Click a row or use **Previous** and **Next** to zoom in. **Ignore** skips intentional marks or bleed. **Reset ignored** brings them back. **Restore view** returns to the center and zoom you had before visiting the first match. Closing the window stops the check and hides the highlights. The artwork and Undo history are unchanged. After editing, run the check again.
 
 ## Tracing guide, timelapse and macros
 
@@ -138,7 +159,26 @@ Windows MSIを使うとセットアップウィザードからインストール
 
 現在のショートカットはアプリ内のヘルプで確認できます。「ファイル → 環境設定 → ショートカット設定」から変更できます。X・D・H・R にツールを割り当てると、そのツールが優先されます。複数のツールに同じキーを割り当てると、そのキーは無効になります。取り消し／やり直しは描画と対応するレイヤー・選択範囲の編集に適用されます。
 
+### レイヤーセット
+
+「ファイル → 新規…」の「レイヤーセット」で、作業に合わせて空のレイヤーを用意できます。初期設定は「1枚」です。次回は最後に作成したセットが選ばれます。描きかけの作品には「レイヤー → レイヤーセットを追加」から、選択中のレイヤーと同じ階層のすぐ上に追加できます。各レイヤーの名前や重ね順は自由に変えられます。追加直後に Ctrl+Z を押すとセット全体が消え、元のレイヤーやマスクに戻ります。Ctrl+Y でやり直すと、再びセットの描き始めの層を選びます。
+
+| セット | 下から上への重ね順 | 最初に描ける層 |
+| --- | --- | --- |
+| カラーイラスト | 下塗り、影、光、線画 | 線画 |
+| 漫画 | ベタ、主線、ホワイト | 主線 |
+| 背景 | 遠景、中景、近景 | 遠景 |
+| 影と光 | 影、光 | 影 |
+
+影は乗算で不透明度40%、光はスクリーンで60%、ほかは通常で100%です。「漫画」は描画用のレイヤーを用意します。仕上がり枠や断ち切りのある原稿を作るときは「漫画」メニューを使います。
+
+マクロの記録中にセットを追加すると、個別の作成・名前・合成モード・不透明度の手順として記録します。レイヤーの上限（2,000枚）やマクロの上限（200手順）を超えるときはセット全体の追加を見送ります。
+
 ### ブラシとキャンバス
+
+- **Tab** または「表示 → パネルを隠す」で、メニューと作品タブを残してキャンバスを広く使えます。もう一度 Tab を押すと元の配置に戻ります。Ctrl+Tab は作品の切り替えです。文字入力中は Tab で入力欄を移動できます。再起動すると通常の配置で開きます。
+- **Shift+X** で透明色に切り替えると、筆先の形や質感を保って消せます。もう一度押すと同じ色で描けます。
+- 「ファイル → 環境設定… → 描画中の表示」で、ブラシの見本、選択範囲の破線の動き、手ブレ補正の水色のガイドを個別にオフにできます。見本をオフにすると試し描きの生成を省き、一覧に多くの名前が並びます。破線を止めると、線を動かすための定期的な再描画も止まります。
 
 - 定規で指定した経路は、ブラシの手ブレ補正や紐引き距離にかかわらずその位置に描かれます。
 - 初期ブラシは線画ペン・粒子鉛筆・平塗り筆・にじみ水彩・エアブラシ・境界ぼかし・指先伸ばし・消しゴム・色混ぜ・二値ペンの10本です。ぼかし・指先・消しゴム・色混ぜの見本では、下地に筆を通した効果を確認できます。
@@ -209,7 +249,9 @@ Windows MSIを使うとセットアップウィザードからインストール
 
 ### 塗り残し・消し忘れチェック
 
-「編集 → 塗り残し・消し忘れチェック…」で、小さな透明穴・孤立した点・仕上がり範囲外の描画を強調します。対象の描画レイヤーを選び、キャンバス全体・漫画の仕上がり枠・指定矩形から範囲を選びます。透明とみなす値と穴・点の最大面積を調整してチェックします。透明穴を探すときは不透明な背景を対象から外してください。候補を押すと拡大確認でき、意図した点や塗り足しは「対象外」にできます。作品の画素と取り消し履歴は変えません。編集後はもう一度チェックしてください。
+「編集 → 塗り残し・消し忘れチェック…」で、小さな透明穴・孤立した点・仕上がり範囲外の描画を強調します。「選択中に合わせる」で、選択中のレイヤーやフォルダー内の描画レイヤーをまとめて指定できます。対象はレイヤーパネルと同じく上から順に並びます。長い名前はポインターを合わせると全文を読めます。透明穴を探すときは不透明な背景を対象から外してください。キャンバス全体・漫画の仕上がり枠・指定矩形から範囲を選び、透明とみなす値と穴・点の最大面積を調整して「チェック」を押します。
+
+「すべて」では先頭500件まで、種類を選ぶとその種類の先頭500件までを確認できます。行を押すか「前へ」「次へ」で候補を拡大します。意図した点や塗り足しは「対象外」にすると飛ばせます。「対象外を戻す」で除外を解除し、「元の表示」で最初の候補に移る前の位置と倍率に戻ります。ウィンドウを閉じると検査と強調表示が止まります。作品の画素と取り消し履歴は変わりません。編集後はもう一度チェックしてください。
 
 ### 下絵ガイド・タイムラプス・マクロ
 

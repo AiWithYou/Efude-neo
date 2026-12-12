@@ -401,6 +401,20 @@ impl EfudeApp {
     /// Tablet input, shortcuts, latency and backups.
     #[allow(unused_variables)]
     pub(crate) fn settings_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.collapsing(self.text("描画中の表示", "Drawing display"), |ui| {
+            let samples = self.text("ブラシの見本を表示", "Show brush samples");
+            if ui
+                .checkbox(&mut self.drawing_display.brush_samples, samples)
+                .changed()
+                && !self.drawing_display.brush_samples
+            {
+                self.brush_previews.clear();
+            }
+            let animate = self.text("選択範囲の破線を動かす", "Animate selection dashes");
+            ui.checkbox(&mut self.drawing_display.animate_selection, animate);
+            let guide = self.text("手ブレ補正のガイドを表示", "Show stabilization guide");
+            ui.checkbox(&mut self.drawing_display.stabilizer_guide, guide);
+        });
         ui.collapsing(self.text("入力診断", "Input diagnostics"), |ui| {
             self.input_diagnostics_ui(ui)
         });
@@ -2245,7 +2259,10 @@ impl EfudeApp {
                 .pick_file()
         {
             match load_brush_texture(&path) {
-                Ok(texture) => brush.tip = Some(texture),
+                Ok(texture) => {
+                    brush.tip = Some(texture);
+                    self.brush_previews.remove(&self.selected_brush);
+                }
                 Err(e) => self.status = format!("先端画像を読み込めません: {e}"),
             }
         }
@@ -2293,6 +2310,8 @@ impl EfudeApp {
                     match load_grain_texture(&path) {
                         Ok(texture) => {
                             brush.set_grain_source(Some(texture));
+                            self.brush_previews.remove(&self.selected_brush);
+                            self.grain_preview = None;
                             if brush.grain <= 0.0 {
                                 brush.grain = 1.0;
                             }
@@ -2314,6 +2333,8 @@ impl EfudeApp {
                                 && let Some(texture) = crate::grain_template(index)
                             {
                                 brush.set_grain_source(Some(texture));
+                                self.brush_previews.remove(&self.selected_brush);
+                                self.grain_preview = None;
                                 if brush.grain <= 0.0 {
                                     brush.grain = 1.0;
                                 }
@@ -3230,6 +3251,13 @@ impl EfudeApp {
                 });
                 ui.add(egui::DragValue::new(&mut self.canvas_dpi_input).range(10.0..=2400.0));
                 ui.end_row();
+                ui.label(if english {
+                    "Layer set"
+                } else {
+                    "レイヤーセット"
+                });
+                self.layer_set_input.picker(ui, english);
+                ui.end_row();
             });
             ui.add_space(8.0);
             ui.horizontal(|ui| {
@@ -3252,9 +3280,13 @@ impl EfudeApp {
             });
         });
         if create && self.new_document() {
+            self.apply_initial_layer_set();
             open = false;
         }
         self.show_new_document = open && self.show_new_document;
+        if !self.show_new_document {
+            self.layer_set_input = self.new_layer_set;
+        }
     }
 }
 

@@ -61,8 +61,8 @@ impl EfudeApp {
     fn transparent_color_button(&mut self, ui: &mut egui::Ui) {
         let label = self.text("透明色", "Transparent");
         let hint = self.text(
-            "透明色で描く：ブラシや塗りつぶしが、その形のまま消します。色を選ぶと戻ります",
-            "Paint with transparency: brushes and fills erase in their own shape. Picking a colour turns it off",
+            "透明色（Shift+X）でブラシや塗りつぶしの形のまま消します。色を選ぶと戻ります",
+            "Transparent (Shift+X) lets brushes and fills erase in their own shape. Pick a colour to turn it off.",
         );
         ui.horizontal(|ui| {
             let (rect, response) =

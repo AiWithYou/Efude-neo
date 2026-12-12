@@ -709,8 +709,30 @@ fn dynamic_source_control(
             }
         });
 }
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(default)]
+struct DrawingDisplay {
+    brush_samples: bool,
+    animate_selection: bool,
+    stabilizer_guide: bool,
+}
+
+impl Default for DrawingDisplay {
+    fn default() -> Self {
+        Self {
+            brush_samples: true,
+            animate_selection: true,
+            stabilizer_guide: true,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct PersistedSettings {
+    #[serde(default)]
+    drawing_display: DrawingDisplay,
+    #[serde(default)]
+    new_layer_set: layer_sets::LayerSet,
     #[serde(default)]
     language_english: bool,
     #[serde(default)]
@@ -1124,6 +1146,8 @@ pub struct EfudeApp {
     show_layers_panel: bool,
     show_help: bool,
     show_settings: bool,
+    drawing_display: DrawingDisplay,
+    panels_hidden: bool,
     workspace: egui_dock::DockState<layout::Pane>,
     /// Where the canvas was drawn last frame (screen rect, screen pixels per
     /// document pixel).
@@ -1135,6 +1159,8 @@ pub struct EfudeApp {
     book_ui: book::BookUi,
     tabs: tabs::Tabs,
     show_new_document: bool,
+    new_layer_set: layer_sets::LayerSet,
+    layer_set_input: layer_sets::LayerSet,
     /// Brush preset waiting for delete confirmation.
     pending_brush_delete: Option<usize>,
     brush_previews: std::collections::HashMap<usize, layout::BrushPreview>,
@@ -1679,6 +1705,8 @@ impl Default for EfudeApp {
             show_layers_panel: true,
             show_help: false,
             show_settings: false,
+            drawing_display: DrawingDisplay::default(),
+            panels_hidden: false,
             workspace: layout::default_workspace(),
             canvas_screen: None,
             history_buttons: [Rect::NOTHING; 2],
@@ -1687,6 +1715,8 @@ impl Default for EfudeApp {
             book_ui: book::BookUi::new(),
             tabs: tabs::Tabs::with_one(),
             show_new_document: false,
+            new_layer_set: layer_sets::LayerSet::default(),
+            layer_set_input: layer_sets::LayerSet::default(),
             pending_brush_delete: None,
             brush_previews: std::collections::HashMap::new(),
             tools_panel_width: default_panel_width(),
@@ -2876,6 +2906,9 @@ impl EfudeApp {
             }
             app.selected_brush = settings.selected_brush.min(app.brushes.len() - 1);
             app.timelapse_export.ffmpeg = settings.timelapse_ffmpeg;
+            app.new_layer_set = settings.new_layer_set;
+            app.layer_set_input = settings.new_layer_set;
+            app.drawing_display = settings.drawing_display;
             app.tool_brushes = settings.tool_brushes;
             // Start with the tool that draws with the remembered brush.
             app.tool = tool_for_brush(app.brushes[app.selected_brush].kind);
@@ -3714,53 +3747,51 @@ impl EfudeApp {
         (self.size * brush.spacing.clamp(0.005, 2.0) * source_min * speed_min * tilt_min).max(0.25)
     }
     fn configured_key(value: &str, fallback: egui::Key) -> egui::Key {
-        match value.trim().to_ascii_uppercase().as_str() {
-            "0" => egui::Key::Num0,
-            "1" => egui::Key::Num1,
-            "2" => egui::Key::Num2,
-            "3" => egui::Key::Num3,
-            "4" => egui::Key::Num4,
-            "5" => egui::Key::Num5,
-            "6" => egui::Key::Num6,
-            "7" => egui::Key::Num7,
-            "8" => egui::Key::Num8,
-            "9" => egui::Key::Num9,
-            "A" => egui::Key::A,
-            "B" => egui::Key::B,
-            "C" => egui::Key::C,
-            "D" => egui::Key::D,
-            "E" => egui::Key::E,
-            "F" => egui::Key::F,
-            "G" => egui::Key::G,
-            "H" => egui::Key::H,
-            "I" => egui::Key::I,
-            "J" => egui::Key::J,
-            "K" => egui::Key::K,
-            "L" => egui::Key::L,
-            "M" => egui::Key::M,
-            "N" => egui::Key::N,
-            "O" => egui::Key::O,
-            "P" => egui::Key::P,
-            "Q" => egui::Key::Q,
-            "R" => egui::Key::R,
-            "S" => egui::Key::S,
-            "T" => egui::Key::T,
-            "U" => egui::Key::U,
-            "V" => egui::Key::V,
-            "W" => egui::Key::W,
-            "X" => egui::Key::X,
-            "Y" => egui::Key::Y,
-            "Z" => egui::Key::Z,
+        let [key] = value.trim().as_bytes() else {
+            return fallback;
+        };
+        match key.to_ascii_uppercase() {
+            b'0' => egui::Key::Num0,
+            b'1' => egui::Key::Num1,
+            b'2' => egui::Key::Num2,
+            b'3' => egui::Key::Num3,
+            b'4' => egui::Key::Num4,
+            b'5' => egui::Key::Num5,
+            b'6' => egui::Key::Num6,
+            b'7' => egui::Key::Num7,
+            b'8' => egui::Key::Num8,
+            b'9' => egui::Key::Num9,
+            b'A' => egui::Key::A,
+            b'B' => egui::Key::B,
+            b'C' => egui::Key::C,
+            b'D' => egui::Key::D,
+            b'E' => egui::Key::E,
+            b'F' => egui::Key::F,
+            b'G' => egui::Key::G,
+            b'H' => egui::Key::H,
+            b'I' => egui::Key::I,
+            b'J' => egui::Key::J,
+            b'K' => egui::Key::K,
+            b'L' => egui::Key::L,
+            b'M' => egui::Key::M,
+            b'N' => egui::Key::N,
+            b'O' => egui::Key::O,
+            b'P' => egui::Key::P,
+            b'Q' => egui::Key::Q,
+            b'R' => egui::Key::R,
+            b'S' => egui::Key::S,
+            b'T' => egui::Key::T,
+            b'U' => egui::Key::U,
+            b'V' => egui::Key::V,
+            b'W' => egui::Key::W,
+            b'X' => egui::Key::X,
+            b'Y' => egui::Key::Y,
+            b'Z' => egui::Key::Z,
             _ => fallback,
         }
     }
     /// Tap a tool key to switch tools; hold it to switch only while held.
-    fn update_held_tool_key(
-        &mut self,
-        ctx: &egui::Context,
-        enabled: bool,
-        tool_keys: &[(egui::Key, Tool, bool)],
-    ) {
+    fn update_held_tool_key(&mut self, ctx: &egui::Context, enabled: bool) {
         let (focused, pointer_down, pointer_released) = ctx.input(|input| {
             (
                 input.focused,
@@ -3786,22 +3817,40 @@ impl EfudeApp {
             }
             return;
         }
-        if !focused || !enabled || pointer_busy {
+        if !focused
+            || !enabled
+            || pointer_busy
+            || !ctx.input(|input| {
+                input
+                    .events
+                    .iter()
+                    .any(|e| matches!(e, egui::Event::Key { pressed: true, .. }))
+            })
+        {
             return;
         }
-        for &(key, tool, hold_only) in tool_keys {
-            if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, key)) {
-                self.held_tool_key = Some(HeldToolKey {
-                    key,
-                    previous: self.tool,
-                    pressed_at: std::time::Instant::now(),
-                    used: false,
-                    released: false,
-                    hold_only,
-                });
-                self.switch_tool(tool);
-                break;
-            }
+        let bindings = self.tool_bindings();
+        let pressed = ctx.input_mut(|input| {
+            bindings
+                .iter()
+                .map(|&(key, tool)| (key, tool, false))
+                .chain([(egui::Key::Space, Tool::Pan, true)])
+                .find(|&(key, _, hold_only)| {
+                    input.key_pressed(key)
+                        && (hold_only || bindings.iter().filter(|(k, _)| *k == key).count() == 1)
+                        && input.consume_key(egui::Modifiers::NONE, key)
+                })
+        });
+        if let Some((key, tool, hold_only)) = pressed {
+            self.held_tool_key = Some(HeldToolKey {
+                key,
+                previous: self.tool,
+                pressed_at: std::time::Instant::now(),
+                used: false,
+                released: false,
+                hold_only,
+            });
+            self.switch_tool(tool);
         }
     }
     fn finish_held_tool_key(&mut self) {
@@ -6149,6 +6198,18 @@ impl EfudeApp {
             && !self.confirm_layer_clear
             && ctx.input(|input| input.focused)
             && !ctx.wants_keyboard_input();
+        // egui schedules focus traversal before the app consumes the key.
+        // A canvas Tab shortcut must not focus the first menu button.
+        let tab_shortcut = shortcuts_enabled
+            && self.paste_preview.is_none()
+            && ctx.input(|input| {
+                input.events.iter().any(|event| {
+                    matches!(event,
+                        egui::Event::Key { key: egui::Key::Tab, pressed: true, modifiers, .. }
+                            if modifiers.is_none() || modifiers.command && !modifiers.alt
+                    )
+                })
+            });
         if shortcuts_enabled {
             // [ and ] change the brush size, as in most painting software.
             let (smaller, larger) = ctx.input(|input| {
@@ -6186,9 +6247,45 @@ impl EfudeApp {
                 ],
             );
         }
-        let tool_bindings = self.tool_bindings();
-        let conflicting_tool_keys = self.conflicting_tool_keys();
         if shortcuts_enabled && self.paste_preview.is_none() {
+            // Consume repeats too. An unmodified tool binding can match Shift+X.
+            let (toggle_color, toggle_panels) = ctx.input_mut(|input| {
+                let mut color = false;
+                let mut panels = false;
+                input.events.retain(|event| {
+                    if let egui::Event::Key {
+                        key,
+                        pressed: true,
+                        repeat,
+                        modifiers,
+                        ..
+                    } = event
+                    {
+                        if *key == egui::Key::X && modifiers.matches_exact(egui::Modifiers::SHIFT) {
+                            color |= !repeat;
+                            return false;
+                        }
+                        if *key == egui::Key::Tab && modifiers.is_none() {
+                            panels |= !repeat;
+                            return false;
+                        }
+                    }
+                    true
+                });
+                if input.pointer.any_down() {
+                    (false, false)
+                } else {
+                    (color, panels)
+                }
+            });
+            if self.active.is_empty() && !self.history.is_active() {
+                if toggle_color {
+                    self.transparent_color = !self.transparent_color;
+                }
+                if toggle_panels {
+                    self.panels_hidden = !self.panels_hidden;
+                }
+            }
             let fresh = |key, command| {
                 ctx.input(|input| {
                     input.events.iter().any(|event| {
@@ -6207,24 +6304,28 @@ impl EfudeApp {
                                 modifiers.matches_exact(egui::Modifiers::COMMAND)
                             } else {
                                 modifiers.is_none()
-                                    && !tool_bindings.iter().any(|(bound, _)| *bound == key)
+                                    && !self.tool_bindings().iter().any(|(bound, _)| *bound == key)
                             }
                     })
                 })
             };
-            if fresh(egui::Key::X, false) {
+            let [swap, reset, flip] =
+                [egui::Key::X, egui::Key::D, egui::Key::H].map(|key| fresh(key, false));
+            let merge = fresh(egui::Key::E, true);
+            let transform = fresh(egui::Key::T, true);
+            if swap {
                 self.swap_colors();
             }
-            if fresh(egui::Key::D, false) {
+            if reset {
                 self.reset_colors();
             }
-            if fresh(egui::Key::H, false) {
+            if flip {
                 self.flip_x = !self.flip_x;
             }
-            if fresh(egui::Key::E, true) {
+            if merge {
                 self.merge_selected(false);
             }
-            if fresh(egui::Key::T, true) {
+            if transform {
                 self.start_transform(false);
             }
             self.session_keys(ctx);
@@ -6232,17 +6333,7 @@ impl EfudeApp {
         // Tool keys: a tap switches tools; holding a key (or using the tool
         // while it is held) switches only until the key is released. Space
         // always works as a held hand tool.
-        let mut tool_keys: Vec<_> = tool_bindings
-            .into_iter()
-            .filter(|(key, _)| !conflicting_tool_keys.contains(key))
-            .map(|(key, tool)| (key, tool, false))
-            .collect();
-        tool_keys.push((egui::Key::Space, Tool::Pan, true));
-        self.update_held_tool_key(
-            ctx,
-            shortcuts_enabled && self.paste_preview.is_none(),
-            &tool_keys,
-        );
+        self.update_held_tool_key(ctx, shortcuts_enabled && self.paste_preview.is_none());
         if shortcuts_enabled && self.paste_preview.is_none() {
             let (delete, escape) = ctx.input_mut(|input| {
                 (
@@ -6290,6 +6381,9 @@ impl EfudeApp {
                 .into();
         }
         self.layout_ui(ctx);
+        if tab_shortcut {
+            ctx.memory_mut(|m| m.stop_text_input());
+        }
         self.recovery_dialog(ctx);
         self.timelapse_start_dialog(ctx);
         self.timelapse_export_dialog(ctx);
@@ -6307,8 +6401,9 @@ impl EfudeApp {
             };
         }
         let english = self.language_english;
+        let mut show_help = self.show_help;
         egui::Window::new(if english { "Efude Help" } else { "Efude ヘルプ" })
-            .open(&mut self.show_help)
+            .open(&mut show_help)
             .default_width(460.0)
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
@@ -6338,7 +6433,7 @@ impl EfudeApp {
                     } else {
                         "Alt を押すと一時スポイトになります。Ctrl+Alt＋左右ドラッグでブラシ径を変更し、ブラシで Shift+クリックすると前の点から直線を引きます。"
                     });
-                    for bindings in tool_bindings.chunks(4) {
+                    for bindings in self.tool_bindings().chunks(4) {
                         let labels: Vec<_> = bindings.iter().map(|(key, tool)| {
                             format!("{} {}", key.name(), layout::tool_name(*tool, english))
                         }).collect();
@@ -6349,12 +6444,16 @@ impl EfudeApp {
                     ui.label(if english { format!("Select all: Ctrl+{}    Deselect: Ctrl+{}    Invert selection: Ctrl+Shift+I", self.shortcuts.select_all, self.shortcuts.deselect) } else { format!("すべてを選択: Ctrl+{}　選択解除: Ctrl+{}　選択範囲を反転: Ctrl+Shift+I", self.shortcuts.select_all, self.shortcuts.deselect) });
                     ui.label(if english { "New: Ctrl+N    Open: Ctrl+O    Save as: Ctrl+Shift+S    Close tab: Ctrl+W    Next / previous tab: Ctrl+Tab / Ctrl+Shift+Tab" } else { "新規: Ctrl+N　開く: Ctrl+O　別名で保存: Ctrl+Shift+S　タブを閉じる: Ctrl+W　次／前のタブ: Ctrl+Tab／Ctrl+Shift+Tab" });
                     ui.label(if english { "New layer: Ctrl+Shift+N    Duplicate layer: Ctrl+J    Redo also: Ctrl+Shift+Z    Brush size: [ ]" } else { "新規レイヤー: Ctrl+Shift+N　レイヤーを複製: Ctrl+J　やり直しは Ctrl+Shift+Z でも　ブラシサイズ: [ ]" });
+                    ui.label(if english { "Tab hides or restores panels. Shift+X switches between your brush colour and transparency." } else { "Tab でパネルを隠す／表示。Shift+X で描画色と透明色を切り替えます。" });
+                    ui.label(if english { "Choose a layer set under File → New or Layer → Add layer set. Undo removes the added set in one step." } else { "新規キャンバスでレイヤーセットを選べます。「レイヤー → レイヤーセットを追加」で加えた分はまとめて取り消せます。" });
+                    ui.label(if english { "File → Preferences → Drawing display controls brush samples, moving selection dashes and the stabilization guide." } else { "「ファイル → 環境設定 → 描画中の表示」でブラシの見本、選択範囲の破線の動き、手ブレ補正のガイドを切り替えられます。" });
                     ui.label(if english { "Edit shortcuts under File → Preferences → Shortcut Settings." } else { "ショートカットは「ファイル → 環境設定 → ショートカット設定」で変更できます。" });
                     ui.separator();
                     ui.label(if english { "For layered work, use Save As before overwriting or enable periodic backups." } else { "レイヤー付きの作業データは、上書き前に別名保存するか定期バックアップを有効にしてください。" });
                     ui.label(if english { "See the project README and docs/spec for more details." } else { "詳細はプロジェクトのREADMEとdocs/specを参照してください。" });
                 });
             });
+        self.show_help = show_help;
         #[cfg(target_os = "windows")]
         self.sync_windows_ink_hook();
         self.absorb_history_tile_changes();
@@ -6416,6 +6515,8 @@ impl eframe::App for EfudeApp {
             storage,
             "settings",
             &PersistedSettings {
+                drawing_display: self.drawing_display,
+                new_layer_set: self.new_layer_set,
                 language_english: self.language_english,
                 timelapse_ffmpeg: self.timelapse_export.ffmpeg.clone(),
                 brushes: self.brushes.clone(),
@@ -6514,6 +6615,7 @@ mod filters_ui;
 mod icons;
 mod inspection;
 mod layer_panel;
+mod layer_sets;
 mod layout;
 mod macros;
 mod material_import;

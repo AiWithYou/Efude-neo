@@ -28,6 +28,384 @@ fn restore_settings(storage: &SettingsStorage) -> EfudeApp {
 }
 
 #[test]
+fn lightweight_new_canvas_starts_with_the_selected_layer_set() {
+    let mut h = Harness::new(56, 36);
+    h.app.canvas_width_input = 512;
+    h.app.canvas_height_input = 384;
+    ctrl_key(&mut h, egui::Key::N, false);
+    h.frames(3);
+    h.click_label("1枚");
+    h.click_label("カラーイラスト");
+    assert!(
+        h.label_rect("線画（選択中）\n光 · スクリーン 60%\n影 · 乗算 40%\n下塗り")
+            .is_some()
+    );
+    h.click_label("作成");
+    let layers = &h.app.doc.layers;
+    assert_eq!(
+        layers.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(),
+        ["下塗り", "影", "光", "線画"]
+    );
+    assert_eq!(layers[1].blend, BlendMode::Multiply);
+    assert_eq!(layers[1].opacity, 0.4);
+    assert_eq!(layers[2].blend, BlendMode::Screen);
+    assert_eq!(layers[2].opacity, 0.6);
+    assert!(
+        layers
+            .iter()
+            .all(|layer| !layer.pixels.has_allocated_tiles())
+    );
+    assert_eq!(h.app.selected_layer, 3);
+    assert!(!h.app.history.is_dirty());
+    assert!(!h.app.history.can_undo());
+    let mut storage = SettingsStorage::default();
+    eframe::App::save(&mut h.app, &mut storage);
+    h.app = restore_settings(&storage);
+    h.app.show_new_document = true;
+    h.frames(3);
+    assert!(h.label_rect("カラーイラスト").is_some());
+    h.click_label("カラーイラスト");
+    h.click_label("影と光");
+    h.click_label("キャンセル");
+    assert!(h.app.layer_set_input == layer_sets::LayerSet::Color);
+    assert!(h.app.new_layer_set == layer_sets::LayerSet::Color);
+    // Internal callers such as manga page creation still start with one layer.
+    assert!(h.app.new_document());
+    assert_eq!(h.app.doc.layers.len(), 1);
+}
+
+#[test]
+fn lightweight_layer_sets_round_trip_as_ordinary_layers_in_native_and_psd_files() {
+    let directory = tempfile::tempdir().unwrap();
+    let native = directory.path().join("layers.efude");
+    let psd = directory.path().join("layers.psd");
+    let mut app = EfudeApp::default();
+    for set in [
+        layer_sets::LayerSet::Color,
+        layer_sets::LayerSet::Manga,
+        layer_sets::LayerSet::Background,
+        layer_sets::LayerSet::Light,
+    ] {
+        app.doc = Document::new(31, 21);
+        app.layer_set_input = set;
+        app.apply_initial_layer_set();
+        app.doc.layers[app.selected_layer]
+            .pixels
+            .set_pixel(12, 10, [60, 20, 80, 220]);
+        let doc = app.document_snapshot();
+        efude_io::save(&native, &doc).unwrap();
+        efude_io::export_psd(&psd, &doc).unwrap();
+        for loaded in [
+            efude_io::load(&native).unwrap(),
+            efude_io::import_psd(&psd).unwrap(),
+        ] {
+            assert_eq!(loaded.layers.len(), doc.layers.len());
+            for (a, b) in loaded.layers.iter().zip(&doc.layers) {
+                assert_eq!((&a.name, a.blend, a.opacity), (&b.name, b.blend, b.opacity));
+                assert_eq!(a.pixels.pixel(12, 10), b.pixels.pixel(12, 10));
+            }
+        }
+    }
+}
+
+#[test]
+fn lightweight_add_layer_set_preserves_work_and_undo_is_atomic() {
+    let mut h = Harness::new(56, 36);
+    h.app.language_english = true;
+    let mut folder = efude_canvas::Layer::new(99, "Group", 56, 36);
+    folder.kind = LayerKind::Folder;
+    h.app.doc.layers[0].parent_id = Some(folder.id);
+    h.app.doc.layers[0]
+        .pixels
+        .set_pixel(15, 8, [10, 20, 30, 200]);
+    h.app.doc.layers.push(folder);
+    h.frames(3);
+    let before = efude_canvas::composite_transparent(&h.app.doc);
+    h.click_label("Layer");
+    // The standard Japanese Windows font has no U+23F5 submenu glyph.
+    assert!(h.label_rect("⏵").is_none());
+    h.click_label("Add layer set");
+    h.click_label("Shadows and light");
+    assert_eq!(h.app.selected_layer, 1);
+    assert_eq!(h.app.doc.layers[1].name, "Shadows");
+    assert_eq!(h.app.doc.layers[2].name, "Light");
+    assert!(
+        h.app.doc.layers[1..=2]
+            .iter()
+            .all(|l| l.parent_id == Some(99))
+    );
+    assert_eq!(efude_canvas::composite_transparent(&h.app.doc), before);
+    assert_eq!(h.app.history.undo_len(), 1);
+    h.app.undo();
+    assert_eq!(h.app.doc.layers.len(), 2);
+    assert_eq!(h.app.selected_layer, 0);
+    assert_eq!(efude_canvas::composite_transparent(&h.app.doc), before);
+    h.app.redo();
+    assert_eq!(h.app.doc.layers.len(), 4);
+    assert_eq!(h.app.selected_layer, 1);
+    assert_eq!(h.app.doc.layers[1].blend, BlendMode::Multiply);
+    assert_eq!(h.app.doc.layers[2].blend, BlendMode::Screen);
+}
+
+#[test]
+fn lightweight_undo_layer_set_restores_mask_and_respects_explicit_selection() {
+    let mut h = Harness::new(12, 12);
+    h.app.doc.layers[0].mask = Some(efude_canvas::TilePixels::new(12, 12));
+    h.app.editing_mask = true;
+    h.app
+        .doc
+        .layers
+        .push(efude_canvas::Layer::new(55, "Other", 12, 12));
+    h.app.add_layer_set(layer_sets::LayerSet::Manga);
+    assert_eq!(h.app.selected_layer, 2);
+    assert!(!h.app.editing_mask);
+    // Even if we select a different member of the set before undoing it.
+    h.app.select_layer(3);
+    h.app.undo();
+    assert_eq!(h.app.selected_layer, 0);
+    assert!(h.app.editing_mask);
+    assert!(!h.app.history.is_dirty());
+    h.app.redo();
+    assert_eq!(h.app.selected_layer, 2);
+    assert!(!h.app.editing_mask);
+    h.app.select_layer(4);
+    for _ in 0..2 {
+        h.app.undo();
+        assert_eq!(h.app.doc.layers[h.app.selected_layer].id, 55);
+        h.app.redo();
+        assert_eq!(h.app.doc.layers[h.app.selected_layer].id, 55);
+    }
+}
+
+#[test]
+fn lightweight_tab_respects_text_input_and_preserves_document_navigation() {
+    let mut h = Harness::new(240, 180);
+    h.app.add_raster_layer();
+    let first_id = h.app.history.document_id();
+    h.app.canvas_width_input = 320;
+    h.app.canvas_height_input = 180;
+    assert!(h.app.new_document());
+    let second_id = h.app.history.document_id();
+    assert_ne!(first_id, second_id);
+    h.frames(4);
+    h.click_label("表示");
+    h.click_label("パネルを隠す");
+    assert!(h.app.panels_hidden);
+    ctrl_key(&mut h, egui::Key::Tab, false);
+    assert_eq!(h.app.history.document_id(), first_id);
+    assert!(h.app.panels_hidden);
+    h.key(egui::Key::Tab, false);
+    ctrl_key(&mut h, egui::Key::Tab, true);
+    h.key(egui::Key::Tab, false);
+    assert_eq!(h.app.history.document_id(), second_id);
+    let mut storage = SettingsStorage::default();
+    eframe::App::save(&mut h.app, &mut storage);
+    assert!(!restore_settings(&storage).panels_hidden);
+    h.frames(3);
+    h.click_label("表示");
+    h.click_label("パネルを表示");
+    assert!(!h.app.panels_hidden);
+    h.app.show_new_document = true;
+    h.frames(3);
+    h.click_label("320");
+    assert!(h.ctx.wants_keyboard_input());
+    h.key(egui::Key::Tab, true);
+    h.key(egui::Key::Tab, false);
+    assert!(!h.app.panels_hidden);
+}
+
+#[test]
+fn lightweight_view_keys_leave_an_active_stroke_alone() {
+    let mut h = Harness::new(240, 180);
+    h.move_to(h.screen(v(40., 50.)));
+    h.button(true, egui::PointerButton::Primary);
+    h.key(egui::Key::Tab, true);
+    h.key(egui::Key::Tab, false);
+    h.frame_modified(
+        vec![egui::Event::Key {
+            key: egui::Key::X,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::SHIFT,
+        }],
+        egui::Modifiers::SHIFT,
+    );
+    h.key(egui::Key::X, false);
+    assert!(!h.app.panels_hidden);
+    assert!(!h.app.transparent_color);
+    h.move_to(h.screen(v(120., 50.)));
+    h.button(false, egui::PointerButton::Primary);
+    assert!(h.app.history.can_undo());
+    assert!(h.pixel(80, 50)[3] > 0);
+}
+
+#[test]
+fn lightweight_tab_gives_the_canvas_room_without_changing_the_workspace() {
+    let mut h = Harness::new(800, 480);
+    let width = h.app.canvas_viewport.0.width();
+    let layout = serde_json::to_string(&h.app.workspace).unwrap();
+    h.key(egui::Key::Tab, true);
+    h.frames(2);
+    assert!(h.app.canvas_viewport.0.width() > width + 300.);
+    assert!(h.label_rect("ブラシの詳細設定…").is_none());
+    assert!(h.label_rect("ファイル").is_some());
+    assert_eq!(serde_json::to_string(&h.app.workspace).unwrap(), layout);
+    h.key(egui::Key::Tab, true);
+    h.frames(2);
+    assert!(h.app.canvas_viewport.0.width() > width + 300.);
+    h.key(egui::Key::Tab, false);
+    h.drag(&[v(120., 140.), v(480., 300.)]);
+    assert!(h.app.history.can_undo());
+    h.key(egui::Key::Tab, true);
+    h.key(egui::Key::Tab, false);
+    h.frames(2);
+    assert_eq!(h.app.canvas_viewport.0.width(), width);
+    assert!(h.label_rect("ブラシの詳細設定…").is_some());
+}
+
+#[test]
+fn lightweight_shift_x_toggles_eraser_without_switching_brush_or_swapping_colors() {
+    use egui::{Event, Key, Modifiers};
+    let mut h = Harness::new(128, 80);
+    h.app.color = [10, 20, 30, 175];
+    h.app.secondary_color = [200, 210, 220, 230];
+    h.fill_rect(0, 0, 128, 80, [255; 4]);
+    let brush = h.app.selected_brush;
+    let toggle = |h: &mut Harness| {
+        h.frame_modified(
+            vec![Event::Key {
+                key: Key::X,
+                physical_key: Some(Key::X),
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::SHIFT,
+            }],
+            Modifiers::SHIFT,
+        );
+        h.key(Key::X, false);
+    };
+    toggle(&mut h);
+    assert!(h.app.transparent_color);
+    h.drag(&[v(12., 40.), v(112., 40.)]);
+    assert!(h.pixel(64, 40)[3] < 255);
+    toggle(&mut h);
+    assert!(!h.app.transparent_color);
+    assert_eq!(h.app.selected_brush, brush);
+    assert_eq!(h.app.color, [10, 20, 30, 175]);
+    assert_eq!(h.app.secondary_color, [200, 210, 220, 230]);
+}
+
+#[test]
+fn lightweight_compact_brush_list_releases_previews_and_keeps_preset_selection() {
+    let mut h = Harness::new(120, 80);
+    assert!(!h.app.brush_previews.is_empty());
+    h.app.show_settings = true;
+    h.frames(3);
+    h.click_label("描画中の表示");
+    h.frames(15);
+    h.click_label("ブラシの見本を表示");
+    h.click_label("選択範囲の破線を動かす");
+    h.click_label("手ブレ補正のガイドを表示");
+    h.app.show_settings = false;
+    h.frames(3);
+    assert!(h.app.brush_previews.is_empty());
+    h.click_label("粒子鉛筆");
+    assert_eq!(h.app.brushes[h.app.selected_brush].name, "粒子鉛筆");
+    let mut storage = SettingsStorage::default();
+    eframe::App::save(&mut h.app, &mut storage);
+    h.app = restore_settings(&storage);
+    h.frames(3);
+    assert!(h.app.brush_previews.is_empty());
+    h.app.show_settings = true;
+    h.frames(3);
+    h.click_label("ブラシの見本を表示");
+    h.frames(3);
+    assert!(!h.app.brush_previews.is_empty());
+}
+
+#[test]
+fn lightweight_display_options_only_change_rendering_and_idle_repaint() {
+    let mut h = Harness::new(128, 80);
+    let mut storage = SettingsStorage::default();
+    assert!(h.app.drawing_display.stabilizer_guide);
+    assert!(h.app.drawing_display.animate_selection);
+    let repaint_delay = |h: &mut Harness| {
+        h.frames(18);
+        h.time += 1. / 60.;
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SCREEN)),
+            time: Some(h.time),
+            ..Default::default()
+        };
+        h.ctx.run(input, |ctx| h.app.update_ui(ctx)).viewport_output[&egui::ViewportId::ROOT]
+            .repaint_delay
+    };
+    h.app.selection = Selection {
+        active: true,
+        mask: vec![255; 128 * 80],
+    };
+    let animating = repaint_delay(&mut h);
+    h.app.drawing_display.animate_selection = false;
+    h.app.drawing_display.stabilizer_guide = false;
+    let still = repaint_delay(&mut h);
+    assert!(
+        animating <= std::time::Duration::from_millis(120),
+        "{animating:?}"
+    );
+    assert!(still > std::time::Duration::from_millis(120), "{still:?}");
+    eframe::App::save(&mut h.app, &mut storage);
+    let restored = restore_settings(&storage).drawing_display;
+    assert!(!restored.stabilizer_guide);
+    assert!(!restored.animate_selection);
+    assert!(restored.brush_samples);
+    let mut normal = Harness::new(128, 80);
+    normal.app.selection = h.app.selection.clone();
+    // Mouse samples are timestamped in whole milliseconds and feed the stabilizer.
+    normal.time = h.time;
+    normal.app.grain_seed = h.app.grain_seed;
+    for harness in [&mut h, &mut normal] {
+        harness.app.brushes[0].stabilization = 15;
+        harness.app.brushes[0].pull_distance = 30.;
+        harness.drag(&[v(10., 30.), v(32., 48.), v(60., 32.), v(118., 40.)]);
+        assert!(harness.app.history.can_undo());
+    }
+    assert!(h.app.doc.layers[0].pixels.to_dense() == normal.app.doc.layers[0].pixels.to_dense());
+    assert_eq!(h.app.selection.mask, normal.app.selection.mask);
+}
+
+#[test]
+fn lightweight_shift_x_ignores_repeat_and_is_independent_of_the_x_tool_binding() {
+    use egui::{Event, Key, Modifiers};
+    let mut h = Harness::new(128, 80);
+    h.app.shortcuts.crop_tool = "x".into();
+    let key = |h: &mut Harness, modifiers| {
+        h.frame_modified(
+            vec![Event::Key {
+                key: Key::X,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }],
+            modifiers,
+        )
+    };
+    let old_tool = h.app.tool;
+    key(&mut h, Modifiers::SHIFT);
+    key(&mut h, Modifiers::SHIFT);
+    h.key(Key::X, false);
+    assert!(h.app.transparent_color);
+    assert_eq!(h.app.tool, old_tool);
+    key(&mut h, Modifiers::ALT | Modifiers::SHIFT);
+    h.key(Key::X, false);
+    assert!(h.app.transparent_color);
+    key(&mut h, Modifiers::NONE);
+    assert_eq!(h.app.tool, Tool::Crop);
+    assert!(h.app.transparent_color);
+}
+
+#[test]
 fn settings_restore_the_full_supported_canvas_zoom_range() {
     let mut app = EfudeApp::default();
     let mut storage = SettingsStorage::default();
@@ -775,25 +1153,48 @@ fn gpu_blend_modes_match_cpu_with_translucent_pixels() {
 }
 
 fn assert_four_pixel_gpu_display_matches_cpu(app: &EfudeApp) {
-    let (_, _, layers) = app.prepare_gpu_composite_tile(0, 0).unwrap();
-    let expected = efude_canvas::composite_display(&app.doc, 0);
-    let instance = wgpu::Instance::default();
-    let Some(adapter) =
-        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
-    else {
+    use std::sync::{Mutex, OnceLock};
+
+    struct DisplayGpu {
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        pipeline: efude_gpu::GpuDabPipeline,
+    }
+    // Exercise the same adapter across modes. Serialize submit/readback, and
+    // keep each comparison's inputs, output texture and mapped buffer private.
+    static GPU: OnceLock<Option<Mutex<DisplayGpu>>> = OnceLock::new();
+    let Some(gpu) = GPU.get_or_init(|| {
+        let instance = wgpu::Instance::default();
+        let adapter =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))?;
+        eprintln!("GPU display comparison: {}", adapter.get_info().name);
+        let (device, queue) = pollster::block_on(adapter.request_device(
+            &wgpu::DeviceDescriptor {
+                required_limits:
+                    wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+                ..Default::default()
+            },
+            None,
+        ))
+        .unwrap();
+        let pipeline = efude_gpu::GpuDabPipeline::new(&device, &queue).unwrap();
+        Some(Mutex::new(DisplayGpu {
+            device,
+            queue,
+            pipeline,
+        }))
+    }) else {
         eprintln!("no GPU adapter; skipping display comparison");
         return;
     };
-    eprintln!("GPU display comparison: {}", adapter.get_info().name);
-    let (device, queue) = pollster::block_on(adapter.request_device(
-        &wgpu::DeviceDescriptor {
-            required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
-            ..Default::default()
-        },
-        None,
-    ))
-    .unwrap();
-    let pipeline = efude_gpu::GpuDabPipeline::new(&device, &queue).unwrap();
+    let (_, _, layers) = app.prepare_gpu_composite_tile(0, 0).unwrap();
+    let expected = efude_canvas::composite_display(&app.doc, 0);
+    let gpu = gpu.lock().unwrap_or_else(|err| err.into_inner());
+    let DisplayGpu {
+        device,
+        queue,
+        pipeline,
+    } = &*gpu;
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: None,
         size: wgpu::Extent3d {
@@ -896,6 +1297,127 @@ fn finishing_check_ui_reports_candidates_then_invalidates_after_an_edit() {
             .is_some()
     );
     assert!(h.label_rect("透明穴 1 · 孤立点 1 · 範囲外 0").is_none());
+}
+
+#[test]
+fn finishing_check_browses_one_kind_skips_ignored_and_restores_the_view() {
+    let mut h = Harness::new(128, 96);
+    h.fill_rect(12, 12, 60, 60, [255; 4]);
+    let pixels = &mut h.app.doc.layers[0].pixels;
+    pixels.set_pixel(30, 30, [0; 4]);
+    pixels.set_pixel(10, 10, [255; 4]);
+    pixels.set_pixel(100, 80, [255; 4]);
+    h.app.zoom = 1.4;
+    h.app.navigator_center = v(41., 29.);
+    let token = h.app.history.state_token();
+    h.app.open_finishing_check();
+    h.frames(3);
+    h.click_label("チェック");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while h.label_rect("透明穴 1 · 孤立点 2 · 範囲外 0").is_none()
+        && std::time::Instant::now() < deadline
+    {
+        h.frames(1);
+        std::thread::yield_now();
+    }
+    h.frames(3);
+    h.click_label("孤立点");
+    h.click_label("次へ");
+    assert_eq!(h.app.navigator_center, v(10.5, 10.5));
+    h.click_label("前へ");
+    assert_eq!(h.app.navigator_center, v(100.5, 80.5));
+    h.click_label("対象外");
+    h.click_label("次へ");
+    assert_eq!(h.app.navigator_center, v(100.5, 80.5));
+    h.click_label("対象外を戻す");
+    h.click_label("透明穴");
+    h.click_label("次へ");
+    assert_eq!(h.app.navigator_center, v(30.5, 30.5));
+    assert!(h.label_rect("孤立点 · 1 px² · (10, 10)").is_none());
+    h.click_label("元の表示");
+    assert_eq!(h.app.navigator_center, v(41., 29.));
+    assert_eq!(h.app.zoom, 1.4);
+    assert_eq!(h.app.history.state_token(), token);
+    assert!(!h.app.history.can_undo());
+}
+
+#[test]
+fn finishing_check_layer_list_matches_panel_order_and_limits_long_names_to_one_row() {
+    let mut h = Harness::new(8, 8);
+    h.app.panels_hidden = true;
+    for id in 2..=200 {
+        h.app
+            .doc
+            .layers
+            .push(efude_canvas::Layer::new(id, format!("Layer {id}"), 8, 8));
+    }
+    let long = "背景のとても長いレイヤー名".repeat(24);
+    h.app.doc.layers[199].name = long.clone();
+    h.app.open_finishing_check();
+    h.frames(3);
+    h.click_label("対象レイヤー");
+    h.frames(16);
+    let first = h.label_rect(&long).expect("top layer first");
+    let second = h
+        .label_rect("Layer 199")
+        .expect("second layer still visible");
+    assert!(first.top() < second.top() && second.top() - first.top() < 40.);
+    assert!(first.width() < 350.);
+    h.click_label("Layer 199");
+    assert!(h.label_rect("対象 2 枚").is_some());
+    assert!(!h.app.history.is_dirty());
+}
+
+#[test]
+fn finishing_check_can_target_the_new_selection_without_a_tab_switch() {
+    let mut h = Harness::new(80, 60);
+    h.app.doc.layers[0].pixels.set_pixel(13, 17, [255; 4]);
+    h.app.add_raster_layer();
+    h.app.open_finishing_check();
+    h.frames(3);
+    h.app.select_layer(0);
+    h.frames(2);
+    h.click_label("選択中に合わせる");
+    h.click_label("チェック");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while h.label_rect("孤立点 · 1 px² · (13, 17)").is_none()
+        && std::time::Instant::now() < deadline
+    {
+        h.frames(1);
+        std::thread::yield_now();
+    }
+    assert!(h.label_rect("孤立点 · 1 px² · (13, 17)").is_some());
+}
+
+#[test]
+fn lightweight_tab_switch_discards_previous_check_and_view() {
+    let mut h = Harness::new(128, 96);
+    h.app.add_raster_layer();
+    h.app.doc.layers[1].pixels.set_pixel(10, 14, [255; 4]);
+    h.app.open_finishing_check();
+    h.frames(3);
+    h.click_label("チェック");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while h.label_rect("孤立点 · 1 px² · (10, 14)").is_none()
+        && std::time::Instant::now() < deadline
+    {
+        h.frames(1);
+        std::thread::yield_now();
+    }
+    h.frames(3);
+    h.click_label("次へ");
+    assert_eq!(h.app.navigator_center, v(10.5, 14.5));
+    h.app.canvas_width_input = 360;
+    h.app.canvas_height_input = 120;
+    assert!(h.app.new_document());
+    h.frames(3);
+    assert!(h.label_rect("孤立点 · 1 px² · (10, 14)").is_none());
+    h.click_label("元の表示");
+    assert_eq!(h.app.navigator_center, v(180., 60.));
+    assert_eq!(h.app.zoom, 1.);
+    h.app.switch_tab(0);
+    h.frames(3);
+    assert!(h.label_rect("孤立点 · 1 px² · (10, 14)").is_none());
 }
 
 #[test]

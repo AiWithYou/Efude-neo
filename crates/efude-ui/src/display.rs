@@ -66,24 +66,19 @@ impl CpuMips {
         size: (u32, u32),
     ) {
         self.ensure(size.0, size.1);
-        let (mut src, mut w, mut h, mut x, mut y) = (block.to_vec(), width, height, x0, y0);
+        let (mut src, mut stride) = (block, width);
+        let (mut w, mut h, mut x, mut y) = (width, height, x0, y0);
         for level in &mut self.levels {
-            efude_canvas::downsample_half_into(
-                &src,
-                w,
-                h,
-                x,
-                y,
+            let Some([tx0, ty0, tx1, ty1]) = efude_canvas::downsample_half_strided(
+                src,
+                stride,
+                (w, h),
+                (x, y),
                 &mut level.pixels,
-                level.width,
-                level.height,
-            );
-            let (tx0, ty0) = (x / 2, y / 2);
-            let tx1 = (x + w).div_ceil(2).min(level.width);
-            let ty1 = (y + h).div_ceil(2).min(level.height);
-            if tx1 <= tx0 || ty1 <= ty0 {
+                (level.width, level.height),
+            ) else {
                 break;
-            }
+            };
             level.dirty = Some(match level.dirty {
                 Some([a, b, c, d]) => [a.min(tx0), b.min(ty0), c.max(tx1), d.max(ty1)],
                 None => [tx0, ty0, tx1, ty1],
@@ -95,15 +90,9 @@ impl CpuMips {
                 (tx1 + (tx1 & 1)).min(level.width),
                 (ty1 + (ty1 & 1)).min(level.height),
             );
-            let (nw, nh) = (ex1 - ex0, ey1 - ey0);
-            let mut next = vec![0u8; (nw * nh * 4) as usize];
-            for row in 0..nh {
-                let from = (((ey0 + row) * level.width + ex0) * 4) as usize;
-                let to = (row * nw * 4) as usize;
-                next[to..to + (nw * 4) as usize]
-                    .copy_from_slice(&level.pixels[from..from + (nw * 4) as usize]);
-            }
-            (src, w, h, x, y) = (next, nw, nh, ex0, ey0);
+            stride = level.width;
+            src = &level.pixels[((ey0 * stride + ex0) * 4) as usize..];
+            (w, h, x, y) = (ex1 - ex0, ey1 - ey0, ex0, ey0);
         }
     }
 
@@ -132,14 +121,22 @@ impl CpuMips {
             }
             (Some(texture), Some([x0, y0, x1, y1])) => {
                 let (w, h) = (x1 - x0, y1 - y0);
-                let mut part = Vec::with_capacity((w * h * 4) as usize);
+                let mut pixels = Vec::with_capacity((w * h) as usize);
+                let source = level.pixels.as_chunks::<4>().0;
                 for row in y0..y1 {
-                    let from = ((row * level.width + x0) * 4) as usize;
-                    part.extend_from_slice(&level.pixels[from..from + (w * 4) as usize]);
+                    let from = (row * level.width + x0) as usize;
+                    pixels.extend(
+                        source[from..from + w as usize]
+                            .iter()
+                            .map(|&[r, g, b, a]| egui::Color32::from_rgba_unmultiplied(r, g, b, a)),
+                    );
                 }
                 texture.set_partial(
                     [x0 as usize, y0 as usize],
-                    egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &part),
+                    egui::ColorImage {
+                        size: [w as usize, h as usize],
+                        pixels,
+                    },
                     options,
                 );
             }
@@ -195,6 +192,72 @@ mod tests {
         assert!((corner.x - corner.x.round()).abs() < 1e-4);
         assert!((corner.y - corner.y.round()).abs() < 1e-4);
         assert!((snapped.min - rect.min).length() < 1.0);
+    }
+
+    #[test]
+    fn mips_upload_only_the_changed_rectangle_with_correct_alpha() {
+        let size = (1024, 768);
+        let mut mips = CpuMips::default();
+        let ctx = egui::Context::default();
+        let tile = |pixel: [u8; 4]| pixel.repeat(256 * 256);
+        mips.update_block(&tile([0; 4]), 256, 256, 0, 0, size);
+        let mut id = None;
+        let _ = ctx.run(Default::default(), |ctx| id = mips.texture_for(ctx, 0.5));
+        let pixel = [150, 64, 211, 97];
+        mips.update_block(&tile(pixel), 256, 256, 512, 256, size);
+        let out = ctx.run(Default::default(), |ctx| {
+            assert_eq!(mips.texture_for(ctx, 0.5), id)
+        });
+        let (_, delta) = out
+            .textures_delta
+            .set
+            .into_iter()
+            .find(|(tex, _)| Some(*tex) == id)
+            .unwrap();
+        assert_eq!(delta.pos, Some([256, 128]));
+        let egui::ImageData::Color(image) = delta.image else {
+            panic!("expected RGBA");
+        };
+        let expected =
+            egui::ColorImage::from_rgba_unmultiplied([128, 128], &pixel.repeat(128 * 128));
+        assert_eq!(image.size, expected.size);
+        assert!(image.pixels == expected.pixels);
+    }
+
+    #[test]
+    fn mips_partial_tiles_match_full_refresh_on_odd_and_thin_canvases() {
+        for (width, height) in [(777u32, 537u32), (1, 1031), (513, 1), (512, 255), (33, 77)] {
+            let mut tiled = CpuMips::default();
+            let mut flat = vec![0; (width * height * 4) as usize];
+            let size = (width, height);
+            tiled.update_block(&flat, width, height, 0, 0, size);
+            for y in (0..height).step_by(256).rev() {
+                for x in (0..width).step_by(256) {
+                    let (w, h) = (256.min(width - x), 256.min(height - y));
+                    let mut tile = Vec::new();
+                    for row in y..y + h {
+                        for col in x..x + w {
+                            let i = ((row * width + col) * 4) as usize;
+                            let pixel =
+                                [row as u8, col as u8, (row ^ col) as u8, (row + col) as u8];
+                            flat[i..i + 4].copy_from_slice(&pixel);
+                            tile.extend(pixel);
+                        }
+                    }
+                    tiled.update_block(&tile, w, h, x, y, size);
+                }
+            }
+            let mut full = CpuMips::default();
+            full.update_block(&flat, width, height, 0, 0, size);
+            assert_eq!(tiled.levels.len(), full.levels.len());
+            for (tiled, full) in tiled.levels.iter().zip(&full.levels) {
+                assert!(
+                    tiled.pixels == full.pixels,
+                    "size {size:?}, level {}",
+                    tiled.width
+                );
+            }
+        }
     }
 
     #[test]

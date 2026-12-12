@@ -1113,6 +1113,7 @@ impl EfudeApp {
                 | Tool::SelectionBrush
                 | Tool::QuickMask
         ) && !self.active.is_empty()
+            && self.drawing_display.stabilizer_guide
             && let Some(stabilized) = self.stabilized_cursor
         {
             let latest = self.active.last().unwrap().position;
@@ -1365,8 +1366,12 @@ impl EfudeApp {
                 (visible_x.clone(), visible_y.clone()),
                 step,
             );
-            let time = ctx.input(|input| input.time) as f32;
-            let phase = (time * 12.0) % 8.0;
+            let phase = if self.drawing_display.animate_selection {
+                ctx.request_repaint_after(std::time::Duration::from_millis(120));
+                (ctx.input(|input| input.time) as f32 * 12.0) % 8.0
+            } else {
+                0.
+            };
             let white = Stroke::new(1.0, Color32::WHITE);
             let black = Stroke::new(1.0, Color32::from_gray(10));
             let mut shapes = Vec::with_capacity(runs.len() * 3);
@@ -1383,7 +1388,6 @@ impl EfudeApp {
                 ));
             }
             painter.extend(shapes);
-            ctx.request_repaint_after(std::time::Duration::from_millis(120));
         }
         self.paint_comic_overlay(&painter, &to_screen);
         self.paint_finishing_check(&painter, &to_screen);

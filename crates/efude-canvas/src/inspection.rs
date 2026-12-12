@@ -5,6 +5,10 @@ use crate::{Document, LayerKind, TILE_SIZE};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+/// Counts include every component. Keep a bounded sample of each kind so
+/// hundreds of early specks cannot hide a later hole.
+pub const CANDIDATES_PER_KIND: usize = 500;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Hole,
@@ -81,20 +85,76 @@ fn cancelled(cancel: &AtomicBool) -> Result<(), String> {
     }
 }
 
+/// Immutable inputs for a background check. Vector strokes have already
+/// been rasterized in their layer tiles. Keep only the data the check reads.
+pub struct Snapshot {
+    document: Document,
+    selected: HashSet<u64>,
+}
+
+impl Snapshot {
+    pub fn new(doc: &Document, layer_ids: &[u64]) -> Self {
+        let selected = layer_ids.iter().copied().collect();
+        let (_, sources) = input_layers(doc, &selected);
+        let layers = sources
+            .map(|l| crate::Layer {
+                visible: l.visible,
+                opacity: l.opacity,
+                clipping: l.clipping,
+                kind: l.kind,
+                parent_id: l.parent_id,
+                pixels: l.pixels.clone(),
+                mask: l.mask.clone(),
+                tone: l.tone,
+                ..crate::Layer::new(l.id, "", doc.width, doc.height)
+            })
+            .collect();
+        Self {
+            document: Document {
+                width: doc.width,
+                height: doc.height,
+                dpi: doc.dpi,
+                layers,
+                guide: None,
+                metadata: Default::default(),
+            },
+            selected,
+        }
+    }
+
+    pub fn inspect(&self, options: &Options, cancel: &AtomicBool) -> Result<Report, String> {
+        inspect_selected(&self.document, &self.selected, options, cancel)
+    }
+}
+
+// Only non-clipped layers below the highest selected clipping layer can
+// contribute a base. Leave folders in place for ancestor visibility and masks.
+fn input_layers<'a>(
+    doc: &'a Document,
+    selected: &'a HashSet<u64>,
+) -> (bool, impl Iterator<Item = &'a crate::Layer>) {
+    let last_clip = doc
+        .layers
+        .iter()
+        .rposition(|l| l.clipping && selected.contains(&l.id));
+    let sources = doc.layers.iter().enumerate().filter_map(move |(i, layer)| {
+        (layer.kind == LayerKind::Folder
+            || selected.contains(&layer.id)
+            || (!layer.clipping && last_clip.is_some_and(|last| i < last)))
+        .then_some(layer)
+    });
+    (last_clip.is_some(), sources)
+}
+
 /// The alpha of chosen layers, with original visibility, masks and clipping.
 /// Excluded layers still supply clipping alpha; their artwork is not included.
 fn alpha(doc: &Document, selected: &HashSet<u64>, cancel: &AtomicBool) -> Result<Vec<u8>, String> {
+    cancelled(cancel)?;
     let count = doc.width as usize * doc.height as usize;
-    let has_clipping = doc
-        .layers
-        .iter()
-        .any(|l| l.clipping && selected.contains(&l.id));
-    if count * if has_clipping { 5 } else { 1 } > 512 * 1024 * 1024 {
-        return Err("チェック用画像が大きすぎます。クリッピング以外のレイヤーに対象を絞るか、小さい複製で確認してください".into());
-    }
+    let (has_clipping, inputs) = input_layers(doc, selected);
     let mut out = filled(count, 0u8)?;
     let mut base = if has_clipping {
-        filled(count, 0f32)?
+        filled((TILE_SIZE * TILE_SIZE) as usize, 0f32)?
     } else {
         Vec::new()
     };
@@ -104,8 +164,15 @@ fn alpha(doc: &Document, selected: &HashSet<u64>, cancel: &AtomicBool) -> Result
         .enumerate()
         .map(|(i, l)| (l.id, i))
         .collect();
-    for layer in doc.layers.iter().filter(|l| l.kind == LayerKind::Raster) {
+    // Bin references, not pixels. Preserve bottom-to-top order within each
+    // tile and do not scan a full layer stack at every empty canvas tile.
+    let columns = doc.width.div_ceil(TILE_SIZE);
+    let rows = doc.height.div_ceil(TILE_SIZE);
+    let mut tiles = vec![Vec::new(); (columns * rows) as usize];
+    let mut sources = Vec::new();
+    for layer in inputs.filter(|l| l.kind == LayerKind::Raster) {
         cancelled(cancel)?;
+        let include = selected.contains(&layer.id);
         let mut visible = layer.visible;
         let mut opacity = layer.opacity.clamp(0.0, 1.0);
         let mut masks = Vec::new();
@@ -124,35 +191,42 @@ fn alpha(doc: &Document, selected: &HashSet<u64>, cancel: &AtomicBool) -> Result
             }
             parent = group.parent_id;
         }
-        if !visible {
+        if !visible || opacity <= 0.0 {
             continue;
         }
-        let include = selected.contains(&layer.id);
-        if !include && !has_clipping {
-            continue;
-        }
+        masks.extend(layer.mask.iter());
+        let source = sources.len();
+        sources.push((layer, include, opacity, masks));
         for ((tx, ty), tile) in layer.pixels.tiles() {
-            cancelled(cancel)?;
-            let (ox, oy) = (tx * TILE_SIZE, ty * TILE_SIZE);
-            if ox >= doc.width || oy >= doc.height {
-                continue;
+            if tx < columns && ty < rows {
+                tiles[(ty * columns + tx) as usize].push((source, tile));
             }
-            let tile = crate::display_tile(layer, doc.dpi, tx, ty, (0, 0), tile);
-            let ancestor_tiles: Vec<_> = masks.iter().filter_map(|m| m.tile_data(tx, ty)).collect();
-            let own_mask = layer.mask.as_ref().and_then(|m| m.tile_data(tx, ty));
+        }
+    }
+    for (index, stack) in tiles.into_iter().enumerate() {
+        if !stack.iter().any(|&(source, _)| sources[source].1) {
+            continue;
+        }
+        let (tx, ty) = (index as u32 % columns, index as u32 / columns);
+        let (ox, oy) = (tx * TILE_SIZE, ty * TILE_SIZE);
+        base.fill(0.0);
+        for (source, tile) in stack {
+            cancelled(cancel)?;
+            let (layer, include, opacity, ref masks) = sources[source];
+            // Tint changes only RGB. Tone can change the alpha being checked.
+            let tile = crate::tone_display_tile(layer, doc.dpi, tx, ty, (0, 0), tile);
+            let masks: Vec<_> = masks.iter().filter_map(|m| m.tile_data(tx, ty)).collect();
             for y in 0..TILE_SIZE.min(doc.height - oy) {
                 for x in 0..TILE_SIZE.min(doc.width - ox) {
-                    let i = ((y * TILE_SIZE + x) * 4) as usize;
+                    let local = (y * TILE_SIZE + x) as usize;
+                    let i = local * 4;
                     let p = ((oy + y) * doc.width + ox + x) as usize;
                     let mut sa = tile[i + 3] as f32 / 255.0 * opacity;
-                    for mask in &ancestor_tiles {
-                        sa *= mask[i] as f32 / 255.0;
-                    }
-                    if let Some(mask) = own_mask {
+                    for mask in &masks {
                         sa *= mask[i] as f32 / 255.0;
                     }
                     if layer.clipping {
-                        sa *= base[p];
+                        sa *= base[local];
                     }
                     if sa <= 0.0 {
                         continue;
@@ -164,7 +238,7 @@ fn alpha(doc: &Document, selected: &HashSet<u64>, cancel: &AtomicBool) -> Result
                     if has_clipping && !layer.clipping {
                         // Match the renderer: earlier clipped ink must not
                         // enlarge the coverage supplied to later clipping runs.
-                        base[p] = sa + base[p] * (1.0 - sa);
+                        base[local] = sa + base[local] * (1.0 - sa);
                     }
                 }
             }
@@ -180,10 +254,19 @@ pub fn inspect(
     options: &Options,
     cancel: &AtomicBool,
 ) -> Result<Report, String> {
-    if !crate::valid_document_dimensions(doc.width, doc.height) || layer_ids.is_empty() {
+    let selected = layer_ids.iter().copied().collect();
+    inspect_selected(doc, &selected, options, cancel)
+}
+
+fn inspect_selected(
+    doc: &Document,
+    selected: &HashSet<u64>,
+    options: &Options,
+    cancel: &AtomicBool,
+) -> Result<Report, String> {
+    if !crate::valid_document_dimensions(doc.width, doc.height) || selected.is_empty() {
         return Err("チェック対象のレイヤーまたは画像サイズが不正です".into());
     }
-    let selected: HashSet<_> = layer_ids.iter().copied().collect();
     if !selected.iter().all(|id| {
         doc.layers
             .iter()
@@ -201,7 +284,7 @@ pub fn inspect(
             "対象レイヤーがすべて非表示または不透明度0です。表示状態を確認してください".into(),
         );
     }
-    let mut mask = alpha(doc, &selected, cancel)?;
+    let mut mask = alpha(doc, selected, cancel)?;
     for chunk in mask.chunks_mut(4096) {
         cancelled(cancel)?;
         for value in chunk {
@@ -212,6 +295,11 @@ pub fn inspect(
     report.hidden_layers = hidden_layers;
     Ok(report)
 }
+
+// Either colour has the same meaning once queued. Adjacent visited runs
+// can then be skipped together in later scans.
+const VISITED: u8 = 2;
+const RUN_BLOCK: usize = 32;
 
 fn inspect_mask(
     width: u32,
@@ -237,12 +325,19 @@ fn inspect_mask(
     let mut stack = Vec::new();
     for y in 0..height {
         cancelled(cancel)?;
-        for x in 0..width {
-            let color = mask[(y * width + x) as usize];
-            if color > 1 {
+        let mut x = 0;
+        while x < width {
+            let row = &mask[(y * width + x) as usize..((y + 1) * width) as usize];
+            let color = row[0];
+            if color == VISITED
+                || (color == 0 && options.hole_area == 0)
+                || (color == 1 && options.speck_area == 0 && finishing.is_none())
+            {
+                x += run_len(row);
                 continue;
             }
             let first = mark_run(mask, width, y, x, color);
+            x = first.1 + 1;
             stack.push((y, first.0, first.1));
             let mut bounds = [width, height, 0, 0];
             let mut area = 0u64;
@@ -264,19 +359,30 @@ fn inspect_mask(
                 if color == 1
                     && let Some(b) = finishing
                 {
-                    for px in left..=right {
-                        if px < b[0] || px >= b[2] || ry < b[1] || ry >= b[3] {
-                            outside += 1;
-                            outside_bounds[0] = outside_bounds[0].min(px);
+                    // Count the outside portions of this entire horizontal run.
+                    let spans = if ry < b[1] || ry >= b[3] {
+                        [(left, right + 1), (0, 0)]
+                    } else {
+                        [(left, b[0].min(right + 1)), (left.max(b[2]), right + 1)]
+                    };
+                    for (start, end) in spans {
+                        if start < end {
+                            outside += u64::from(end - start);
+                            outside_bounds[0] = outside_bounds[0].min(start);
                             outside_bounds[1] = outside_bounds[1].min(ry);
-                            outside_bounds[2] = outside_bounds[2].max(px + 1);
+                            outside_bounds[2] = outside_bounds[2].max(end);
                             outside_bounds[3] = outside_bounds[3].max(ry + 1);
                         }
                     }
                 }
-                for ny in [ry.checked_sub(1), (ry + 1 < height).then_some(ry + 1)]
-                    .into_iter()
-                    .flatten()
+                // The seed is on the topmost row of this component. Every
+                // connected run on an earlier row would already have reached it.
+                for ny in [
+                    (ry > y).then(|| ry - 1),
+                    (ry + 1 < height).then_some(ry + 1),
+                ]
+                .into_iter()
+                .flatten()
                 {
                     // Eight-connected ink preserves diagonal strokes; four-connected
                     // transparency identifies holes enclosed by those strokes.
@@ -291,7 +397,8 @@ fn inspect_mask(
                         right
                     };
                     while nx <= end {
-                        if mask[(ny * width + nx) as usize] == color {
+                        let at = (ny * width + nx) as usize;
+                        if mask[at] == color {
                             let run = mark_run(mask, width, ny, nx, color);
                             stack.push((ny, run.0, run.1));
                             if stack.len() > 1_000_000 {
@@ -301,7 +408,11 @@ fn inspect_mask(
                             }
                             nx = run.1 + 1;
                         } else {
-                            nx += 1;
+                            nx += if end - nx + 1 >= RUN_BLOCK as u32 {
+                                run_len(&mask[at..(ny * width + end + 1) as usize])
+                            } else {
+                                1
+                            };
                         }
                     }
                 }
@@ -320,26 +431,62 @@ fn inspect_mask(
     Ok(report)
 }
 
+/// Scan uniform paper or already visited pixels a block at a time.
+/// The caller bounds this non-empty slice to the current scan interval.
+#[inline]
+fn run_len(row: &[u8]) -> u32 {
+    let color = row[0];
+    if row.len() < 2 || row[1] != color {
+        return 1;
+    }
+    let mut n = 2;
+    while n + RUN_BLOCK <= row.len() && row[n..n + RUN_BLOCK] == [color; RUN_BLOCK] {
+        n += RUN_BLOCK;
+    }
+    while n < row.len() && row[n] == color {
+        n += 1;
+    }
+    n as u32
+}
+
+#[inline]
 fn mark_run(mask: &mut [u8], width: u32, y: u32, x: u32, color: u8) -> (u32, u32) {
     let row = &mut mask[(y * width) as usize..((y + 1) * width) as usize];
-    let (mut left, mut right) = (x, x);
-    while left > 0 && row[(left - 1) as usize] == color {
+    let mut left = x as usize;
+    while left > 0 && row[left - 1] == color {
         left -= 1;
+        row[left] = VISITED;
     }
-    while right + 1 < width && row[(right + 1) as usize] == color {
-        right += 1;
+    // Touch short marks directly. A one-pixel stroke should not have to
+    // compare 32 neighbours or call a bulk fill before we can advance.
+    let mut end = x as usize;
+    let head = (end + 4).min(row.len());
+    while end < head {
+        if row[end] != color {
+            return (left as u32, end as u32 - 1);
+        }
+        row[end] = VISITED;
+        end += 1;
     }
-    row[left as usize..=right as usize].fill(color + 2);
-    (left, right)
+    while end + RUN_BLOCK <= row.len() && row[end..end + RUN_BLOCK] == [color; RUN_BLOCK] {
+        row[end..end + RUN_BLOCK].fill(VISITED);
+        end += RUN_BLOCK;
+    }
+    while end < row.len() && row[end] == color {
+        row[end] = VISITED;
+        end += 1;
+    }
+    (left as u32, end as u32 - 1)
 }
 
 fn add(report: &mut Report, kind: Kind, bounds: [u32; 4], area: u64) {
-    report.counts[match kind {
+    let count = &mut report.counts[match kind {
         Kind::Hole => 0,
         Kind::Speck => 1,
         Kind::Outside => 2,
-    }] += 1;
-    if report.candidates.len() < 500 {
+    }];
+    *count += 1;
+    if *count <= CANDIDATES_PER_KIND {
         report.candidates.push(Candidate { kind, bounds, area });
     }
 }
@@ -347,6 +494,210 @@ fn add(report: &mut Report, kind: Kind, bounds: [u32; 4], area: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn horizontal_runs_stop_at_the_first_change_or_slice_end() {
+        for value in 0..=3 {
+            let mut row = [value; 517];
+            for n in 1..row.len() {
+                assert_eq!(run_len(&row[..n]), n as u32);
+                row[n] ^= 1;
+                assert_eq!(run_len(&row), n as u32);
+                row[n] = value;
+            }
+        }
+    }
+
+    #[test]
+    fn marking_short_and_long_runs_coalesces_visited_pixels_without_crossing_edges() {
+        for size in [1, 2, 3, 4, 5, 31, 32, 33, 35, 36, 37, 64, 68, 1024] {
+            for start in [0, size / 2, size - 1] {
+                let mut row = vec![1; size + 4];
+                row[..2].fill(0);
+                row[size + 2..].fill(0);
+                let width = row.len() as u32;
+                assert_eq!(
+                    mark_run(&mut row, width, 0, 2 + start as u32, 1),
+                    (2, size as u32 + 1)
+                );
+                assert_eq!(&row[..2], &[0, 0]);
+                assert_eq!(&row[size + 2..], &[0, 0]);
+                mark_run(&mut row, width, 0, 1, 0);
+                assert_eq!(run_len(&row), size as u32 + 2);
+            }
+        }
+    }
+
+    #[test]
+    fn run_edges_and_disabled_categories_keep_the_same_bounds() {
+        for x in [1u32, 15, 16, 31, 32, 63, 64, 255, 256, 511] {
+            let width = x + 3;
+            for (holes, specks) in [(0, 0), (1, 1), (0, 1), (1, 0)] {
+                let mut mask = vec![0; (width * 7) as usize];
+                for y in 1..4 {
+                    for i in (x - 1)..=x + 1 {
+                        mask[(y * width + i) as usize] = 1;
+                    }
+                }
+                mask[(2 * width + x) as usize] = 0;
+                mask[(5 * width + x) as usize] = 1;
+                let options = Options {
+                    hole_area: holes,
+                    speck_area: specks,
+                    finishing_bounds: Some([0, 0, x + 1, 7]),
+                    ..Default::default()
+                };
+                let report =
+                    inspect_mask(width, 7, &mut mask, &options, &AtomicBool::new(false)).unwrap();
+                assert_eq!(report.counts, [holes as usize, specks as usize, 1]);
+                assert_eq!(
+                    report.candidates[0],
+                    Candidate {
+                        kind: Kind::Outside,
+                        area: 3,
+                        bounds: [x + 1, 1, x + 2, 4],
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn each_category_keeps_its_first_500_candidates_in_scan_order() {
+        let mut report = Report::default();
+        for x in 0..525 {
+            add(&mut report, Kind::Speck, [x, 0, x + 1, 1], 1);
+        }
+        add(&mut report, Kind::Hole, [1, 2, 2, 3], 1);
+        for x in 0..501 {
+            add(&mut report, Kind::Outside, [x, 3, x + 1, 4], 1);
+        }
+        assert_eq!(report.counts, [1, 525, 501]);
+        assert_eq!(report.candidates.len(), 1001);
+        assert_eq!(report.candidates[499].bounds, [499, 0, 500, 1]);
+        assert_eq!(report.candidates[500].kind, Kind::Hole);
+        assert_eq!(report.candidates[1000].bounds, [499, 3, 500, 4]);
+    }
+
+    #[test]
+    fn clipped_checks_cross_tiles_and_include_only_the_chosen_ink() {
+        let mut doc = Document::new(515, 260);
+        let mut clip = crate::Layer::new(2, "ink", doc.width, doc.height);
+        clip.clipping = true;
+        for y in 252..260 {
+            for x in 252..260 {
+                doc.layers[0].pixels.set_pixel(x, y, [128; 4]);
+                if !(255..=256).contains(&x) || !(255..=256).contains(&y) {
+                    clip.pixels.set_pixel(x, y, [255; 4]);
+                }
+            }
+        }
+        // There is no base under this tile. It must not inherit a previous tile.
+        clip.pixels.set_pixel(512, 256, [255; 4]);
+        doc.layers[0].pixels.set_pixel(514, 259, [255; 4]);
+        doc.layers.push(clip);
+        let stop = AtomicBool::new(false);
+        let options = Options {
+            alpha_threshold: 127,
+            finishing_bounds: Some([253, 253, 259, 259]),
+            ..Options::default()
+        };
+        let result = inspect(&doc, &[2], &options, &stop).unwrap();
+        assert_eq!(result.counts, [1, 0, 1]);
+        assert_eq!(result.candidates[0].bounds, [252, 252, 260, 260]);
+        assert_eq!(result.candidates[0].area, 28);
+        assert_eq!(result.candidates[1].bounds, [255, 255, 257, 257]);
+        assert_eq!(result.candidates[1].area, 4);
+        let empty = Options {
+            alpha_threshold: 128,
+            ..options
+        };
+        assert_eq!(inspect(&doc, &[2], &empty, &stop).unwrap().counts, [0; 3]);
+        assert!(inspect(&doc, &[2], &empty, &AtomicBool::new(true)).is_err());
+    }
+
+    #[test]
+    fn check_snapshot_shares_tiles_and_leaves_editable_vector_data_behind() {
+        let mut doc = Document::new(16, 16);
+        doc.metadata.insert("comic".into(), "panels".into());
+        doc.layers[0].pixels.set_pixel(2, 2, [255; 4]);
+        let mut ink = crate::Layer::new(2, "vector", 16, 16);
+        ink.clipping = true;
+        ink.vector = Some(vec![crate::VectorStroke {
+            points: vec![crate::VectorPoint {
+                x: 2.,
+                y: 2.,
+                width: 1.,
+            }],
+            anchors: vec![],
+            color: [255; 4],
+            hardness: 1.,
+        }]);
+        ink.pixels.set_pixel(2, 2, [255; 4]);
+        ink.pixels.set_pixel(9, 9, [255; 4]);
+        doc.layers.push(ink);
+        doc.layers.push(crate::Layer::new(3, "above", 16, 16));
+        let snapshot = Snapshot::new(&doc, &[2]);
+        assert_eq!(snapshot.document.layers.len(), 2);
+        assert!(snapshot.document.metadata.is_empty());
+        let saved = &snapshot.document.layers[1];
+        assert!(saved.vector.is_none());
+        assert_eq!(
+            saved.pixels.tile_data(0, 0).unwrap().as_ptr(),
+            doc.layers[1].pixels.tile_data(0, 0).unwrap().as_ptr()
+        );
+        let stop = AtomicBool::new(false);
+        let options = Options::default();
+        let expected = inspect(&doc, &[2], &options, &stop).unwrap();
+        doc.layers[0].pixels.set_pixel(2, 2, [0; 4]);
+        doc.layers[1].pixels.set_pixel(2, 2, [0; 4]);
+        let result = snapshot.inspect(&options, &stop).unwrap();
+        assert_eq!(result.candidates, expected.candidates);
+        assert_eq!(result.counts, [0, 1, 0]);
+        assert_eq!(result.candidates[0].bounds, [2, 2, 3, 3]);
+        assert_eq!(Snapshot::new(&doc, &[3]).document.layers.len(), 1);
+    }
+
+    #[test]
+    fn tiled_alpha_matches_display_for_masks_partial_tiles_and_clipping_runs() {
+        let (w, h) = (513, 259);
+        let mut doc = Document::new(w, h);
+        let mut folder = crate::Layer::new(9, "folder", w, h);
+        folder.kind = LayerKind::Folder;
+        folder.opacity = 0.73;
+        let mut mask = crate::TilePixels::new(w, h);
+        mask.ensure_tile_filled(256, 256, [92; 4]);
+        folder.mask = Some(mask);
+        doc.layers.push(folder);
+        for id in 2..=5 {
+            let mut layer = crate::Layer::new(id, "ink", w, h);
+            layer.clipping = id % 2 == 0;
+            layer.opacity = 0.61;
+            layer.parent_id = Some(9);
+            layer.layer_color = Some([10, 250, 240]);
+            let mut mask = crate::TilePixels::new(w, h);
+            mask.ensure_tile_filled(0, 0, [157; 4]);
+            layer.mask = Some(mask);
+            doc.layers.push(layer);
+        }
+        for layer in &mut doc.layers {
+            for y in 0..h {
+                for x in (y % 7..w).step_by(7) {
+                    let a = (x * 313 + y * 719 + layer.id as u32 * 53) as u8;
+                    layer.pixels.set_pixel(x, y, [12, 65, 123, a]);
+                }
+            }
+        }
+        let chosen = HashSet::from([1, 2, 3, 4, 5]);
+        let check = alpha(&doc, &chosen, &AtomicBool::new(false)).unwrap();
+        let display = crate::composite_transparent(&doc);
+        assert!(
+            check
+                .iter()
+                .zip(display.chunks_exact(4))
+                .all(|(a, p)| *a == p[3])
+        );
+    }
 
     #[test]
     fn enclosed_hole_speck_and_outside_are_candidates_without_changing_pixels() {
