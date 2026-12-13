@@ -17,33 +17,49 @@
 
 Efude-neo is a fork of [Efude by 852wa](https://github.com/852wa/Efude), with pressure-sensitive brushes, layer editing and manga tools. We thank the original project's author and contributors.
 
+**Windows 10 or 11 (64-bit)** · [Portable ZIP](https://github.com/AiWithYou/Efude-neo/releases/download/v0.6.0/Efude-v0.6.0-windows-x64.zip) · [MSI installer](https://github.com/AiWithYou/Efude-neo/releases/download/v0.6.0/Efude-v0.6.0-windows-x64.msi) · [v0.6.0 release notes and SHA-256 hashes](https://github.com/AiWithYou/Efude-neo/releases/tag/v0.6.0)
+
+## What's new in v0.6.0
+
+| Task | How to do it |
+| --- | --- |
+| Set up layers in one step | Press **Ctrl+N** and choose **Color illustration**, **Manga**, **Background** or **Shadows and light**. In an existing drawing, use **Layer → Add layer set**. Undo the entire set with **Ctrl+Z**. |
+| Make room for the canvas | Press **Tab** to hide the panels. Press it again to restore the layout. |
+| Erase with the same brush texture | Press **Shift+X** to paint with transparency. Press it again to restore your colour. |
+| Reduce redraws | Open **File → Preferences → Drawing display** to turn off brush samples, animated selection dashes or the stabilization guide individually. |
+| Review missed spots | Open **Edit → Finishing check**, filter by type and use **Next** to zoom in. Skip intentional marks and choose **Restore view** when done. |
+
 ![Efude-neo with an illustration open on the canvas, with brush presets and tool settings on the left and colour controls and layers on the right.](docs/images/screenshot.png)
 
-> **Public test.** The app is under active development. Files and settings may change between versions — keep backups of important work.
+### Performance compared with v0.5.1
+
+| Windows x64 measurements (medians) | v0.5.1 | v0.6.0 |
+| --- | ---: | ---: |
+| Memory just after startup, portable build | 339.91 MiB | 339.94 MiB |
+| Finishing check on four layers of brush strokes | 91.6 ms | **52.5 ms** |
+| Peak memory during a check on two 8,192 × 8,192 px layers with 16 matching dots | 333 MiB | **15 MiB** |
+
+The four-layer check returned the same 120 findings in the same order, with matching types, bounds and areas. [Test conditions and more results (Japanese)](https://github.com/AiWithYou/Efude-neo/releases/tag/v0.6.0)
 
 ## Download and launch
 
-**Requires Windows 10 or 11 (64-bit).** Pen tablets work through Windows Ink or WinTab.
+- **[Portable ZIP](https://github.com/AiWithYou/Efude-neo/releases/download/v0.6.0/Efude-v0.6.0-windows-x64.zip)** — Extract the archive and run `efude.exe`.
+- **[MSI installer](https://github.com/AiWithYou/Efude-neo/releases/download/v0.6.0/Efude-v0.6.0-windows-x64.msi)** — Follow the setup wizard. The product name appears as “Efude”.
 
-Open the [Efude-neo download page](https://github.com/AiWithYou/Efude-neo/releases/latest) and choose one of these files:
+The v0.6.0 executable and installer are unsigned. Windows may show a warning on first launch. Check the filenames and SHA-256 hashes on the [release page](https://github.com/AiWithYou/Efude-neo/releases/tag/v0.6.0). Pen tablets work through Windows Ink or WinTab.
 
-| Download | How to launch |
-| --- | --- |
-| `Efude-v<version>-windows-x64.zip` (portable) | Extract it anywhere and run `efude.exe`. No installer is needed. |
-| `Efude-v<version>-windows-x64.msi` (installer) | Open it and follow the setup wizard. |
-
-Unsigned builds may trigger Windows SmartScreen on first launch. Check that the file came from this repository's release page, then use **More info → Run anyway** to launch it.
-
-The original Efude has separate releases. Use the link above to download **Efude-neo**.
+> **Public test.** The `.efude` file format is unchanged from v0.5.1. Keep backups of important work while the app is in development.
 
 ## Start a drawing
 
 The interface starts in Japanese. Select **English** from the **ヘルプ (Help)** menu to switch languages.
 
-1. Under **File → New…** (Ctrl+N), choose the dimensions and a [layer set](docs/images/new-canvas-en.png), then select **Create**. **Color illustration** gives you separate layers for line art, light, shadows and flats.
+1. Under **File → New…** (Ctrl+N), choose the dimensions and a layer set, then select **Create**. **Color illustration** gives you separate layers for line art, light, shadows and flats.
 2. Choose one of ten presets, such as Liner or Grain Pencil, in **Brush**. Set the colour in **Color** and the size (px) and brush opacity (%) in **Tool**, then draw on the canvas.
 3. Press **Ctrl+S** to save an `.efude` document. On the first save, choose its location and name.
 4. To share an image, use **File → Export…** and choose PNG or JPEG.
+
+![New canvas dialog showing the Color illustration layer set](docs/images/new-canvas-en.png)
 
 The `.efude` format keeps layers and Efude-specific document settings for later editing. Keep this document after exporting an image. PNG preserves transparency; JPEG uses a white background. Layered PSD is available for exchanging work with other apps, but does not preserve every Efude-specific setting.
 
