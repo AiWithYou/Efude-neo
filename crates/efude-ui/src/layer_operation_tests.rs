@@ -595,6 +595,78 @@ fn duplicating_a_subtree_near_the_native_limit_is_atomic() {
 }
 
 #[test]
+fn native_tile_budget_rejects_a_whole_set_before_changes_and_accepts_an_exact_fit() {
+    let mut app = EfudeApp::default();
+    app.doc = Document::new(8192, 8192);
+    app.doc
+        .layers
+        .extend((2..=1950).map(|id| efude_canvas::Layer::new(id, "L", 8192, 8192)));
+    let state = app.history.state_token();
+    app.add_layer_set(layer_sets::LayerSet::Color);
+    assert_eq!(app.doc.layers.len(), 1950);
+    assert_eq!(app.history.state_token(), state);
+    assert_eq!(app.selected_layer, 0);
+    assert!(app.status.contains("1953"), "{}", app.status);
+    app.add_layer_set(layer_sets::LayerSet::Manga);
+    assert_eq!(app.doc.layers.len(), 1953);
+    app.add_raster_layer();
+    assert_eq!(app.doc.layers.len(), 1953);
+    assert_eq!(app.history.undo_len(), 1);
+    app.undo();
+    assert_eq!(app.doc.layers.len(), 1950);
+}
+
+#[test]
+fn native_tile_budget_uses_the_import_destination_even_for_a_parked_tab() {
+    let mut app = EfudeApp::default();
+    app.doc = Document::new(10000, 10000);
+    app.doc
+        .layers
+        .extend((2..=1250).map(|id| efude_canvas::Layer::new(id, "L", 10000, 10000)));
+    app.doc.layers[0].pixels.set_pixel(0, 0, [1, 2, 3, 255]);
+    let document_id = app.history.document_id();
+    app.open_document_tab();
+    assert_eq!(app.tabs.active, 1);
+    app.replace_document(Document::new(1, 1), None);
+    let imported = app.install_image_in_parked_tab(
+        document_id,
+        std::path::Path::new("image.png"),
+        1,
+        1,
+        vec![10, 20, 30, 255],
+    );
+    assert_eq!(imported, Err(1250));
+    assert_eq!(app.doc.layers.len(), 1);
+    app.switch_tab(0);
+    assert_eq!(app.doc.layers.len(), 1250);
+    assert_eq!(app.doc.layers[0].pixels.pixel(0, 0), [1, 2, 3, 255]);
+    assert!(!app.history.is_dirty());
+}
+
+#[test]
+fn native_tile_budget_checks_the_new_size_before_touching_the_document() {
+    let mut app = EfudeApp::default();
+    app.doc = Document::new(8, 8);
+    app.doc
+        .layers
+        .extend((2..=1251).map(|id| efude_canvas::Layer::new(id, "L", 8, 8)));
+    app.selection.rectangle(8, 8, (1, 1), (4, 4));
+    let mask = app.selection.mask.clone();
+    app.canvas_width_input = 10000;
+    app.canvas_height_input = 10000;
+    app.apply_canvas_size();
+    assert_eq!((app.doc.width, app.doc.height), (8, 8));
+    assert!(app.status.contains("1250"), "{}", app.status);
+    assert_eq!(app.selection.mask, mask);
+    assert!(!app.history.can_undo());
+    app.canvas_width_input = 9984;
+    app.canvas_height_input = 9984;
+    app.apply_canvas_size();
+    assert_eq!((app.doc.width, app.doc.height), (9984, 9984));
+    assert!(app.history.can_undo());
+}
+
+#[test]
 fn pending_image_import_at_the_native_limit_preserves_active_and_parked_tabs() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("import-limit.efude");

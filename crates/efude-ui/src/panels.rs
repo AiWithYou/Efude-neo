@@ -3029,6 +3029,12 @@ impl EfudeApp {
     }
 
     pub(crate) fn apply_canvas_size(&mut self) {
+        let limit = efude_io::max_efude_layers(self.canvas_width_input, self.canvas_height_input);
+        // The resize operation reports invalid dimensions separately.
+        if limit != 0 && self.doc.layers.len() > limit {
+            self.status = self.layer_limit_message(limit);
+            return;
+        }
         self.finish_pending_canvas_gesture();
         self.history.begin();
         let before_selection_active = self.selection.active;

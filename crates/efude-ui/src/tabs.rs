@@ -70,7 +70,7 @@ impl EfudeApp {
         width: u32,
         height: u32,
         rgba: Vec<u8>,
-    ) -> Result<bool, ()> {
+    ) -> Result<bool, usize> {
         let Some(tab) = self
             .tabs
             .slots

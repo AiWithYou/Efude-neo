@@ -2676,19 +2676,20 @@ impl EfudeApp {
     }
 
     fn can_add_layers(&mut self, count: usize) -> bool {
-        if self
-            .doc
-            .layers
-            .len()
-            .checked_add(count)
-            .is_some_and(|total| total <= 2000)
-        {
+        let limit = efude_io::max_efude_layers(self.doc.width, self.doc.height);
+        if self.doc.layers.len().saturating_add(count) <= limit {
             true
         } else {
-            self.status = self
-                .text("レイヤー数の上限です（2000）", "Layer limit reached (2000)")
-                .into();
+            self.status = self.layer_limit_message(limit);
             false
+        }
+    }
+
+    fn layer_limit_message(&self, limit: usize) -> String {
+        if self.language_english {
+            format!("This canvas size supports up to {limit} layers")
+        } else {
+            format!("この原稿サイズのレイヤー上限は{limit}枚です")
         }
     }
 
@@ -2773,6 +2774,7 @@ impl EfudeApp {
             .collect::<Vec<_>>();
         self.record_macro_creation(macros::Step::DuplicateActive, root_id, &created);
     }
+    /// Return the inserted index, or the destination's layer limit on failure.
     fn insert_image_layer(
         doc: &mut Document,
         history: &mut History,
@@ -2780,9 +2782,10 @@ impl EfudeApp {
         width: u32,
         height: u32,
         rgba: Vec<u8>,
-    ) -> Result<usize, ()> {
-        if doc.layers.len() >= 2000 {
-            return Err(());
+    ) -> Result<usize, usize> {
+        let limit = efude_io::max_efude_layers(doc.width, doc.height);
+        if doc.layers.len() >= limit {
+            return Err(limit);
         }
         let id = allocate_ids(doc.layers.iter().map(|layer| layer.id), 1)[0];
         let name = path
@@ -6036,41 +6039,47 @@ impl EfudeApp {
                     let installed = if self.history.document_id() == document_id {
                         self.finish_pending_canvas_gesture();
                         self.commit_pending_guide_edit();
-                        match Self::insert_image_layer(
+                        Self::insert_image_layer(
                             &mut self.doc,
                             &mut self.history,
                             &path,
                             width,
                             height,
                             rgba,
-                        ) {
-                            Ok(index) => {
-                                self.selected_layer = index;
-                                self.editing_mask = false;
-                                self.canvas_texture_dirty = true;
-                                self.navigator_texture_dirty = true;
-                                Ok(true)
-                            }
-                            Err(()) => Err(()),
-                        }
+                        )
+                        .map(|index| {
+                            self.selected_layer = index;
+                            self.editing_mask = false;
+                            self.canvas_texture_dirty = true;
+                            self.navigator_texture_dirty = true;
+                            true
+                        })
                     } else {
                         self.install_image_in_parked_tab(document_id, &path, width, height, rgba)
                     };
                     self.status = match installed {
-                        Ok(true) => if self.language_english {
-                            format!("Imported image as a new layer: {name}")
-                        } else {
-                            format!("画像を新しいレイヤーに読み込みました: {name}")
-                        },
-                        Ok(false) => self.text(
-                            "読み込み先のタブが閉じられたため、画像の読み込みを取り消しました",
-                            "Image import cancelled because its destination tab was closed",
-                        )
-                        .into(),
-                        Err(()) => self.text(
-                            "レイヤー数の上限に達したため、画像の読み込みを取り消しました（2000）",
-                            "Image import cancelled because the layer limit was reached (2000)",
-                        ).into(),
+                        Ok(true) => {
+                            if self.language_english {
+                                format!("Imported image as a new layer: {name}")
+                            } else {
+                                format!("画像を新しいレイヤーに読み込みました: {name}")
+                            }
+                        }
+                        Ok(false) => self
+                            .text(
+                                "読み込み先のタブが閉じられたため、画像の読み込みを取り消しました",
+                                "Image import cancelled because its destination tab was closed",
+                            )
+                            .into(),
+                        Err(limit) => {
+                            if self.language_english {
+                                format!(
+                                    "Image import cancelled. The destination supports up to {limit} layers"
+                                )
+                            } else {
+                                format!("画像を追加できません。読み込み先の上限は{limit}枚です")
+                            }
+                        }
                     };
                 }
                 IoCompletion::ReferenceLoaded {

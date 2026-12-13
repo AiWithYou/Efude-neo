@@ -36,7 +36,7 @@ Under **File → New…**, choose a **Layer set**. The dialog starts with **Sing
 
 The Shadows layer uses Multiply at 40% opacity. The Light layer uses Screen at 60%. All other layers use Normal at 100%. The Manga set prepares drawing layers only. Use the Manga menu to create a page with trim and bleed.
 
-When you add a set while recording a macro, the macro stores separate steps for creating, naming and setting the blend mode and opacity of each layer. A set that would exceed 2,000 layers or 200 recorded steps is skipped in full.
+When you record a set in a macro, each creation, name, blend mode and opacity change is a separate step. Efude skips the entire set if it would exceed 200 recorded steps or the canvas layer limit. The limit is 2,000 layers for most canvases, 1,953 at 8,192 × 8,192 px and 1,250 at 10,000 × 10,000 px. It also applies to image imports, macro playback and resizing the canvas.
 
 ## Brush and canvas controls
 
@@ -172,7 +172,9 @@ Windows MSIを使うとセットアップウィザードからインストール
 
 影は乗算で不透明度40%、光はスクリーンで60%、ほかは通常で100%です。「漫画」は描画用のレイヤーを用意します。仕上がり枠や断ち切りのある原稿を作るときは「漫画」メニューを使います。
 
-マクロの記録中にセットを追加すると、個別の作成・名前・合成モード・不透明度の手順として記録します。レイヤーの上限（2,000枚）やマクロの上限（200手順）を超えるときはセット全体の追加を見送ります。
+マクロの記録中にセットを追加すると、レイヤーの作成、名前、合成モード、不透明度を個別の手順として記録します。マクロの上限（200手順）や原稿のレイヤー上限を超えるときは、セット全体の追加を見送ります。
+
+レイヤーの上限は通常2,000枚です。大きな原稿では保存形式に合わせて少なくなり、8,192×8,192 pxで1,953枚、10,000×10,000 pxで1,250枚です。画像を新しいレイヤーに読み込むときや、マクロの実行、キャンバスサイズの変更にも同じ上限を使います。
 
 ### ブラシとキャンバス
 

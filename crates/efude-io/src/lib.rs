@@ -127,20 +127,20 @@ fn reserve_efude_tile_memory(used: &mut u64, limit: u64) -> Result<(), Box<dyn s
     Ok(())
 }
 
-fn validate_tile_slots(
-    width: u32,
-    height: u32,
-    layer_count: u64,
-    limit: u64,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let tile_slots = u64::from(width.div_ceil(TILE_SIZE))
-        .checked_mul(u64::from(height.div_ceil(TILE_SIZE)))
-        .and_then(|slots| slots.checked_mul(layer_count))
-        .ok_or(".efude canvas and layer count overflow")?;
-    if tile_slots > limit {
-        return Err(".efude canvas and layer count exceed loading limits".into());
+impl EfudeLimits {
+    fn max_layers(self, width: u32, height: u32) -> usize {
+        if !efude_canvas::valid_document_dimensions(width, height) {
+            return 0;
+        }
+        let slots = u64::from(width.div_ceil(TILE_SIZE)) * u64::from(height.div_ceil(TILE_SIZE));
+        (self.tile_slots / slots).min(2000) as usize
     }
-    Ok(())
+}
+
+/// Maximum layer count for these canvas dimensions in an `.efude` file.
+/// Invalid dimensions return zero. Limits on decoded pixels and metadata still apply.
+pub fn max_efude_layers(width: u32, height: u32) -> usize {
+    EFUDE_LIMITS.max_layers(width, height)
 }
 
 fn uniform_mask_value(data: &[u8]) -> Option<u8> {
@@ -202,15 +202,9 @@ fn save_with_limits(
     if !doc.dpi.is_finite() || doc.dpi <= 0.0 || doc.dpi > 10_000.0 {
         return Err(".efude DPI is invalid".into());
     }
-    if doc.layers.is_empty() || doc.layers.len() > 2000 {
+    if doc.layers.is_empty() || doc.layers.len() > limits.max_layers(doc.width, doc.height) {
         return Err(".efude layer count is outside the supported range".into());
     }
-    validate_tile_slots(
-        doc.width,
-        doc.height,
-        doc.layers.len() as u64,
-        limits.tile_slots,
-    )?;
     if doc.guide.as_ref().is_some_and(|guide| !guide.is_valid()) {
         return Err(".efude tracing guide is invalid".into());
     }
@@ -512,10 +506,9 @@ fn load_with_limits(
     layers_entry.read_to_end(&mut layers_bytes)?;
     drop(layers_entry);
     let metas: Vec<serde_json::Value> = serde_json::from_slice(&layers_bytes)?;
-    if metas.is_empty() || metas.len() > 2000 {
+    if metas.is_empty() || metas.len() > limits.max_layers(width, height) {
         return Err(".efude layer count is outside the supported range".into());
     }
-    validate_tile_slots(width, height, metas.len() as u64, limits.tile_slots)?;
     let mut layers = Vec::new();
     let mut ids = std::collections::HashSet::new();
     let mut allocated_tile_memory = 0u64;
@@ -2874,6 +2867,18 @@ mod tests {
             (None, None) => {}
             _ => panic!("guide lost during budget round trip"),
         }
+    }
+
+    #[test]
+    fn native_tile_budget_rounds_each_axis_and_caps_the_layer_count() {
+        assert_eq!(max_efude_layers(1, 1), 2000);
+        assert_eq!(max_efude_layers(8192, 7936), 2000);
+        assert_eq!(max_efude_layers(8192, 7937), 1953);
+        assert_eq!(max_efude_layers(8192, 8192), 1953);
+        assert_eq!(max_efude_layers(8193, 8192), 1893);
+        assert_eq!(max_efude_layers(10000, 10000), 1250);
+        assert_eq!(max_efude_layers(0, 1), 0);
+        assert_eq!(max_efude_layers(10001, 10000), 0);
     }
 
     #[test]

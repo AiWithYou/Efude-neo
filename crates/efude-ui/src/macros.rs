@@ -1080,16 +1080,16 @@ impl EfudeApp {
         }
         match step {
             Step::NewRaster => {
-                if self.doc.layers.len() >= 2000 {
-                    return Err("レイヤー数またはIDの上限です".into());
+                if !self.can_add_layers(1) {
+                    return Err(self.status.clone());
                 }
                 self.add_raster_layer();
             }
             Step::DuplicateActive => {
                 let id = self.doc.layers[self.selected_layer].id;
                 let copied = efude_canvas::subtree_ids(&self.doc.layers, id).len();
-                if self.doc.layers.len() + copied > 2000 {
-                    return Err("レイヤー数またはIDの上限です".into());
+                if !self.can_add_layers(copied) {
+                    return Err(self.status.clone());
                 }
                 self.duplicate_layer_subtree();
             }
@@ -1217,6 +1217,29 @@ mod tests {
         assert_eq!(app.history.state_token(), state);
         assert!(!app.history.can_undo());
         assert!(app.editing_mask, "failed macro changed the painting target");
+    }
+
+    #[test]
+    fn native_tile_budget_rolls_back_layer_creation_and_duplication() {
+        let mut app = EfudeApp::default();
+        app.doc = Document::new(8192, 8192);
+        app.doc
+            .layers
+            .extend((2..=1952).map(|id| efude_canvas::Layer::new(id, "L", 8192, 8192)));
+        let state = app.history.state_token();
+        for second in [Step::NewRaster, Step::DuplicateActive] {
+            let definition = Definition {
+                version: 1,
+                name: "Too many tile slots".into(),
+                steps: vec![legacy(Step::NewRaster), legacy(second)],
+            };
+            let error = app.run_macro(&definition).unwrap_err();
+            assert!(error.contains("1953"), "{error}");
+            assert_eq!(app.doc.layers.len(), 1952);
+            assert_eq!(app.selected_layer, 0);
+            assert_eq!(app.history.state_token(), state);
+            assert!(!app.history.can_undo());
+        }
     }
 
     #[test]

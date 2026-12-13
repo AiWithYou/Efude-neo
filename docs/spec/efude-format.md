@@ -4,6 +4,10 @@ An `.efude` file is a ZIP container. The first uncompressed entry is `mimetype` 
 
 Saving over an existing `.efude` file rebuilds the archive in a temporary file and atomically replaces the original. Byte-identical metadata, masks, previews, and tiles are copied from the previous ZIP entry when their uncompressed contents match. Unchanged raster tiles are compared after LZ4 decoding so their compressed LZ4 blocks can be copied without recompression. Changed entries are written anew, and entries no longer present in the document are omitted.
 
+## Layer count and canvas dimensions
+
+For a valid canvas, each layer occupies `ceil(width / 256) × ceil(height / 256)` tile slots in the file budget, including empty layers and folders. The maximum layer count is the smaller of 2,000 and `floor(2,000,000 / slots_per_layer)`. The editor uses this same limit before adding a layer or a whole set, importing into the destination tab or resizing. Macro playback rolls back the entire operation if it reaches the limit. The budget does not allocate pixel buffers for empty tiles. The archive and decoded tile byte limits still apply.
+
 ## Layer properties and blend modes
 
 Each layer record in `layers.json` has the following additional properties.
