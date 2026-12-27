@@ -7,6 +7,7 @@
 //! (same coverage formulas, same f16 stroke state, same compositing), one
 //! invocation per pixel. `tests` compare the two pixel by pixel.
 
+use super::{reserve_buffer, staging};
 use efude_brush::engine::{COVER_TILE, CoverAccelerator, CoverBatch, CoverTileResult};
 
 const COVER_SHADER: &str = r#"
@@ -244,11 +245,22 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 /// Batches with more blocks than this are left to the CPU.
 const MAX_TILES: usize = 4096;
 
+#[derive(Default)]
+#[cfg_attr(test, derive(Clone, Debug, PartialEq))]
+struct CoverBuffers {
+    params: Option<wgpu::Buffer>,
+    input: Option<wgpu::Buffer>,
+    io: Option<wgpu::Buffer>,
+    readback: Option<wgpu::Buffer>,
+    binding: Option<wgpu::BindGroup>,
+}
+
 pub struct GpuCover {
     device: wgpu::Device,
     queue: wgpu::Queue,
     layout: wgpu::BindGroupLayout,
     pipeline: wgpu::ComputePipeline,
+    buffers: std::sync::Mutex<CoverBuffers>,
     batches: std::sync::atomic::AtomicU64,
 }
 
@@ -310,6 +322,7 @@ impl GpuCover {
             queue: queue.clone(),
             layout,
             pipeline,
+            buffers: std::sync::Mutex::default(),
             batches: std::sync::atomic::AtomicU64::new(0),
         })
     }
@@ -349,7 +362,6 @@ impl GpuCover {
     }
 
     fn run(&self, batch: &CoverBatch) -> Result<Vec<CoverTileResult>, String> {
-        use wgpu::util::DeviceExt;
         let tile_count = batch.tiles.len();
         if tile_count == 0 {
             return Ok(Vec::new());
@@ -368,80 +380,79 @@ impl GpuCover {
         }) {
             return Err("invalid cover tile".into());
         }
-        // Read-only words: dabs, tiles, cells, textures.
-        let mut input: Vec<u32> =
-            Vec::with_capacity(batch.dabs.len() * 16 + tile_count * (8 + cells_per_tile * 2));
-        for dab in &batch.dabs {
-            input.extend(
-                [
-                    dab.center[0],
-                    dab.center[1],
-                    dab.radius,
-                    dab.thin_alpha,
-                    dab.aspect,
-                    dab.sin,
-                    dab.cos,
-                    dab.edge,
-                    dab.reach,
-                    dab.alpha,
-                    dab.color[0],
-                    dab.color[1],
-                    dab.color[2],
-                    0.0,
-                    0.0,
-                    0.0,
-                ]
-                .map(f32::to_bits),
-            );
-        }
-        let tile_offset = input.len();
-        input.resize(tile_offset + tile_count * 8, 0);
-        for (index, tile) in batch.tiles.iter().enumerate() {
-            let first = input.len() as u32;
-            input.extend_from_slice(&tile.dabs);
-            let header = tile_offset + index * 8;
-            input[header..header + 6].copy_from_slice(&[
-                tile.origin[0],
-                tile.origin[1],
-                tile.width,
-                tile.height,
-                first,
-                tile.dabs.len() as u32,
-            ]);
-        }
-        let cell_offset = input.len();
-        for tile in &batch.tiles {
-            for (base, selection) in tile.base.iter().zip(&tile.selection) {
-                input.push(u32::from_le_bytes(*base));
-                input.push(*selection as u32);
-            }
-        }
-        let mut texture = |t: &Option<efude_brush::engine::CoverTexture>| match t {
-            Some(t)
-                if t.width > 0
-                    && t.height > 0
-                    && t.coverage.len() == (t.width * t.height) as usize =>
-            {
-                let offset = input.len() as u32;
-                input.extend(t.coverage.iter().map(|&value| value as u32));
-                (t.width, t.height, offset)
-            }
-            _ => (0, 0, 0),
+        // Compute word offsets before mapping staging memory. This avoids both
+        // the packed u32 vectors and a second allocation to serialize each one.
+        let valid_texture = |t: &efude_brush::engine::CoverTexture<'_>| {
+            t.width != 0
+                && t.height != 0
+                && t.width
+                    .checked_mul(t.height)
+                    .is_some_and(|n| n as usize == t.coverage.len())
         };
-        let (tip_width, tip_height, tip_offset) = texture(&batch.tip);
-        let (grain_width, grain_height, grain_offset) = texture(&batch.grain_texture);
+        let tip = batch.tip.filter(valid_texture);
+        let grain = batch.grain_texture.filter(valid_texture);
+        let tile_offset = batch.dabs.len() * 16;
+        let indices_offset = tile_offset + tile_count * 8;
+        let cell_offset = indices_offset + batch.tiles.iter().map(|t| t.dabs.len()).sum::<usize>();
+        let tip_offset = cell_offset + tile_count * cells_per_tile * 2;
+        let grain_offset = tip_offset + tip.map_or(0, |t| t.coverage.len());
+        let input_words = grain_offset + grain.map_or(0, |t| t.coverage.len());
         let io_words = tile_count * cells_per_tile * 6;
-        let mut io = vec![0u32; io_words];
-        for (tile_index, tile) in batch.tiles.iter().enumerate() {
-            for (cell, texel) in tile.state.iter().enumerate() {
-                let base = (tile_index * cells_per_tile + cell) * 6;
-                io[base..base + 4].copy_from_slice(&texel.map(f32::to_bits));
-            }
-        }
-        let limit = self.device.limits().max_storage_buffer_binding_size as usize;
-        if input.len() * 4 > limit || io_words * 4 > limit {
+        let limits = self.device.limits();
+        let max_words = limits
+            .max_buffer_size
+            .min(u64::from(limits.max_storage_buffer_binding_size))
+            / 4;
+        if input_words.max(io_words) as u64 > max_words {
             return Err("batch exceeds the storage buffer limit".into());
         }
+        let input_size = input_words as u64 * 4;
+        let io_size = io_words as u64 * 4;
+        // Serialize the entire submit/map/unmap sequence for this readback slot.
+        let mut cache = self
+            .buffers
+            .lock()
+            .map_err(|_| "GPU cover cache poisoned")?;
+        let CoverBuffers {
+            params,
+            input,
+            io,
+            readback,
+            binding,
+        } = &mut *cache;
+        let params_buffer = reserve_buffer(
+            &self.device,
+            params,
+            binding,
+            "efude-cover-params",
+            96,
+            wgpu::BufferUsages::UNIFORM,
+        );
+        let input_buffer = reserve_buffer(
+            &self.device,
+            input,
+            binding,
+            "efude-cover-input",
+            input_size,
+            wgpu::BufferUsages::STORAGE,
+        );
+        let io_buffer = reserve_buffer(
+            &self.device,
+            io,
+            binding,
+            "efude-cover-io",
+            io_size,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        );
+        let readback = reserve_buffer(
+            &self.device,
+            readback,
+            binding,
+            "efude-cover-readback",
+            io_size,
+            wgpu::BufferUsages::MAP_READ,
+        );
+
         let mut params = [0u32; 24];
         params[0] = batch.dabs.len() as u32;
         params[1] = tile_count as u32;
@@ -452,68 +463,105 @@ impl GpuCover {
         params[6] = batch.grain_fixed as u32;
         params[7] = batch.grain_origin[0].to_bits();
         params[8] = batch.grain_origin[1].to_bits();
-        params[9] = tip_width;
-        params[10] = tip_height;
-        params[11] = tip_offset;
-        params[12] = grain_width;
-        params[13] = grain_height;
-        params[14] = grain_offset;
         params[15] = tile_offset as u32;
         params[16] = cell_offset as u32;
-        params[18] = u32::from(batch.alpha_lock);
         params[17] = batch.grain_rotation.to_bits();
-
-        let bytes = |words: &[u32]| {
-            words
-                .iter()
-                .flat_map(|w| w.to_le_bytes())
-                .collect::<Vec<u8>>()
-        };
-        let params_buffer = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("efude-cover-params"),
-                contents: &bytes(&params),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
-        let input_buffer = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("efude-cover-input"),
-                contents: &bytes(&input),
-                usage: wgpu::BufferUsages::STORAGE,
-            });
-        let io_size = (io_words * 4) as u64;
-        let io_buffer = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("efude-cover-io"),
-                contents: &bytes(&io),
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            });
-        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("efude-cover-readback"),
-            size: io_size,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("efude-cover-bind-group"),
-            layout: &self.layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: params_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: input_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: io_buffer.as_entire_binding(),
-                },
-            ],
+        params[18] = u32::from(batch.alpha_lock);
+        {
+            let mut input_upload = staging(&self.queue, input_buffer, input_size)?;
+            let mut io_upload = staging(&self.queue, io_buffer, io_size)?;
+            let input = input_upload.as_chunks_mut::<4>().0;
+            let io = io_upload.as_chunks_mut::<4>().0;
+            for (words, dab) in input[..tile_offset].chunks_exact_mut(16).zip(&batch.dabs) {
+                words.copy_from_slice(
+                    &[
+                        dab.center[0],
+                        dab.center[1],
+                        dab.radius,
+                        dab.thin_alpha,
+                        dab.aspect,
+                        dab.sin,
+                        dab.cos,
+                        dab.edge,
+                        dab.reach,
+                        dab.alpha,
+                        dab.color[0],
+                        dab.color[1],
+                        dab.color[2],
+                        0.0,
+                        0.0,
+                        0.0,
+                    ]
+                    .map(f32::to_le_bytes),
+                );
+            }
+            let mut first = indices_offset;
+            for (index, tile) in batch.tiles.iter().enumerate() {
+                let header = tile_offset + index * 8;
+                input[header..header + 8].copy_from_slice(
+                    &[
+                        tile.origin[0],
+                        tile.origin[1],
+                        tile.width,
+                        tile.height,
+                        first as u32,
+                        tile.dabs.len() as u32,
+                        0,
+                        0,
+                    ]
+                    .map(u32::to_le_bytes),
+                );
+                for &dab in &tile.dabs {
+                    input[first] = dab.to_le_bytes();
+                    first += 1;
+                }
+                for cell in 0..cells_per_tile {
+                    let i = index * cells_per_tile + cell;
+                    input[cell_offset + i * 2] = tile.base[cell];
+                    input[cell_offset + i * 2 + 1] = u32::from(tile.selection[cell]).to_le_bytes();
+                    io[i * 6..i * 6 + 4].copy_from_slice(&tile.state[cell].map(f32::to_le_bytes));
+                    // Cells outside the partial tile aren't written by the shader.
+                    io[i * 6 + 4] = [0; 4];
+                    io[i * 6 + 5] = [0; 4];
+                }
+            }
+            for (texture, offset, field) in [(tip, tip_offset, 9), (grain, grain_offset, 12)] {
+                if let Some(texture) = texture {
+                    params[field..field + 3].copy_from_slice(&[
+                        texture.width,
+                        texture.height,
+                        offset as u32,
+                    ]);
+                    for (dst, &v) in input[offset..].iter_mut().zip(texture.coverage) {
+                        *dst = u32::from(v).to_le_bytes();
+                    }
+                }
+            }
+        }
+        self.queue.write_buffer(
+            params_buffer,
+            0,
+            params.map(u32::to_le_bytes).as_flattened(),
+        );
+        let bind_group = binding.get_or_insert_with(|| {
+            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("efude-cover-bind-group"),
+                layout: &self.layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: params_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: input_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: io_buffer.as_entire_binding(),
+                    },
+                ],
+            })
         });
         let mut encoder = self
             .device
@@ -526,32 +574,30 @@ impl GpuCover {
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
+            pass.set_bind_group(0, &*bind_group, &[]);
             let groups = COVER_TILE / 8;
             pass.dispatch_workgroups(groups, groups, tile_count as u32);
         }
-        encoder.copy_buffer_to_buffer(&io_buffer, 0, &readback, 0, io_size);
+        encoder.copy_buffer_to_buffer(io_buffer, 0, readback, 0, io_size);
         self.queue.submit(Some(encoder.finish()));
-        let slice = readback.slice(..);
+        let slice = readback.slice(..io_size);
         let (sender, receiver) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |result| {
             let _ = sender.send(result);
         });
         self.device.poll(wgpu::Maintain::Wait);
-        receiver
+        let mapped = receiver
             .recv()
-            .map_err(|error| error.to_string())?
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| error.to_string())
+            .and_then(|result| result.map_err(|error| error.to_string()));
+        if let Err(error) = mapped {
+            // A failed mapping may leave the requested range registered.
+            // Let the next batch start with an unmapped readback buffer.
+            cache.readback = None;
+            return Err(error);
+        }
         let mapped = slice.get_mapped_range();
-        let word = |index: usize| {
-            let offset = index * 4;
-            u32::from_le_bytes([
-                mapped[offset],
-                mapped[offset + 1],
-                mapped[offset + 2],
-                mapped[offset + 3],
-            ])
-        };
+        let words = mapped.as_chunks::<4>().0;
         let mut results = Vec::with_capacity(tile_count);
         for tile in 0..tile_count {
             let mut state = Vec::with_capacity(cells_per_tile);
@@ -559,9 +605,9 @@ impl GpuCover {
             let mut out = Vec::with_capacity(cells_per_tile);
             for cell in 0..cells_per_tile {
                 let base = (tile * cells_per_tile + cell) * 6;
-                state.push([0, 1, 2, 3].map(|i| f32::from_bits(word(base + i))));
-                out.push(word(base + 4).to_le_bytes());
-                touched.push(word(base + 5) != 0);
+                state.push([0, 1, 2, 3].map(|i| f32::from_le_bytes(words[base + i])));
+                out.push(words[base + 4]);
+                touched.push(words[base + 5] != [0; 4]);
             }
             results.push(CoverTileResult {
                 state,
@@ -610,6 +656,61 @@ mod tests {
             }
             Err(error) => panic!("GPU cover pipeline failed: {error}"),
         }
+    }
+
+    #[test]
+    fn growing_cover_buffers_are_reused_for_smaller_partial_tiles() {
+        use efude_brush::engine::{CoverTile, CpuCover};
+        let Some(gpu) = gpu() else {
+            return;
+        };
+        let snapshot = || gpu.buffers.lock().unwrap().clone();
+        let cells = (COVER_TILE * COVER_TILE) as usize;
+        let tile = CoverTile {
+            origin: [0, 0],
+            width: COVER_TILE,
+            height: COVER_TILE,
+            dabs: vec![],
+            base: vec![[15, 25, 40, 255]; cells],
+            state: vec![[0.; 4]; cells],
+            selection: vec![255; cells],
+        };
+        let mut batch = CoverBatch {
+            alpha_lock: false,
+            eraser: false,
+            pencil: false,
+            grain_strength: 0.0,
+            grain_scale: 1.0,
+            grain_fixed: false,
+            grain_origin: [0.0; 2],
+            grain_rotation: 0.0,
+            tip: None,
+            grain_texture: None,
+            dabs: vec![],
+            tiles: vec![tile.clone()],
+        };
+        let check = |batch: &CoverBatch<'_>| {
+            assert_eq!(
+                gpu.run(batch).unwrap(),
+                CpuCover.paint_cover(batch).unwrap()
+            );
+        };
+        check(&batch);
+        let small = snapshot();
+        batch.tiles.push(tile);
+        check(&batch);
+        let large = snapshot();
+        assert_eq!(large.params, small.params);
+        assert_ne!(large.input, small.input);
+        assert_ne!(large.io, small.io);
+        assert_ne!(large.readback, small.readback);
+        assert_ne!(large.binding, small.binding);
+        batch.tiles.truncate(1);
+        batch.tiles[0].width = 1;
+        batch.tiles[0].height = 1;
+        batch.tiles[0].base[0] = [100, 80, 90, 255];
+        check(&batch);
+        assert_eq!(snapshot(), large);
     }
 
     fn background(width: u32, height: u32) -> Document {

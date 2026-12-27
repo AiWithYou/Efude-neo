@@ -1103,6 +1103,157 @@ struct GpuCanvasSurface {
     width: u32,
     height: u32,
 }
+
+struct GpuRasterLayer<'a> {
+    layer: &'a efude_canvas::Layer,
+    opacity: f32,
+    masks: Vec<&'a efude_canvas::TilePixels>,
+}
+
+/// The layer tree stays fixed while we prepare all dirty tiles of one update.
+struct GpuCompositeFrame<'a> {
+    doc: &'a Document,
+    guide: Option<&'a efude_canvas::GuideImage>,
+    layers: Vec<GpuRasterLayer<'a>>,
+}
+
+impl<'a> GpuCompositeFrame<'a> {
+    fn new(doc: &'a Document) -> Self {
+        let indices = doc
+            .layers
+            .iter()
+            .enumerate()
+            .map(|(index, layer)| (layer.id, index))
+            .collect::<std::collections::HashMap<_, _>>();
+        let mut layers = Vec::new();
+        'layers: for layer in doc
+            .layers
+            .iter()
+            .filter(|l| l.kind == LayerKind::Raster && l.visible)
+        {
+            let mut opacity = layer.opacity.clamp(0.0, 1.0);
+            let mut masks = Vec::new();
+            let mut parent = layer.parent_id;
+            // Bound the walk even if a document contains a parent cycle.
+            for _ in 0..doc.layers.len() {
+                let Some(&index) = parent.and_then(|id| indices.get(&id)) else {
+                    break;
+                };
+                let group = &doc.layers[index];
+                if !group.visible {
+                    continue 'layers;
+                }
+                opacity *= group.opacity.clamp(0.0, 1.0);
+                masks.extend(group.mask.as_ref());
+                parent = group.parent_id;
+            }
+            masks.extend(layer.mask.as_ref());
+            layers.push(GpuRasterLayer {
+                layer,
+                opacity,
+                masks,
+            });
+        }
+        let guide = doc
+            .guide
+            .as_ref()
+            .filter(|guide| guide.visible && guide.is_valid());
+        Self { doc, guide, layers }
+    }
+
+    fn batch_size(&self) -> usize {
+        // A mask adds one plane only on tiles where it actually has data.
+        // Bound the worst case for an 8K full refresh, including sparse stacks.
+        const BUDGET: usize = 128 * 1024 * 1024;
+        const PLANE_BYTES: usize = (efude_canvas::TILE_SIZE as usize).pow(2) * 4;
+        let pixels = self.layers.len() + usize::from(self.guide.is_some());
+        let masks = self.layers.iter().filter(|l| !l.masks.is_empty()).count();
+        (BUDGET / PLANE_BYTES / (pixels + masks).max(1)).max(1)
+    }
+
+    fn prepare_gpu_composite_tile(
+        &self,
+        tile_x: u32,
+        tile_y: u32,
+    ) -> Option<(u32, u32, Vec<efude_gpu::GpuCompositeLayer<'a>>)> {
+        let origin_x = tile_x.checked_mul(efude_canvas::TILE_SIZE)?;
+        let origin_y = tile_y.checked_mul(efude_canvas::TILE_SIZE)?;
+        if origin_x >= self.doc.width || origin_y >= self.doc.height {
+            return None;
+        }
+        let width = efude_canvas::TILE_SIZE.min(self.doc.width - origin_x);
+        let height = efude_canvas::TILE_SIZE.min(self.doc.height - origin_y);
+        let mut gpu_layers = Vec::new();
+        if let Some(guide) = self.guide {
+            let mut pixels =
+                vec![0; (efude_canvas::TILE_SIZE * efude_canvas::TILE_SIZE * 4) as usize];
+            for y in 0..height {
+                for x in 0..width {
+                    if let Some(sample) = guide.sample(origin_x + x, origin_y + y) {
+                        let index = ((y * efude_canvas::TILE_SIZE + x) * 4) as usize;
+                        pixels[index..index + 4].copy_from_slice(&sample);
+                    }
+                }
+            }
+            gpu_layers.push(efude_gpu::GpuCompositeLayer {
+                pixels: pixels.into(),
+                coverage: None,
+                opacity: guide.opacity,
+                blend_mode: 0,
+                linear_blend: false,
+                clipping: false,
+                background: true,
+                layer_color: None,
+            });
+        }
+        for plan in &self.layers {
+            let layer = plan.layer;
+            let Some(pixels) = layer.pixels.tile_data(tile_x, tile_y) else {
+                continue;
+            };
+            // Missing mask tiles are fully visible. Only materialize a plane
+            // when the layer or an ancestor contributes a mask on this tile.
+            let mut masks = plan
+                .masks
+                .iter()
+                .filter_map(|mask| mask.tile_data(tile_x, tile_y));
+            let coverage = masks.next().map(|first| {
+                let mut values = first
+                    .chunks_exact(4)
+                    .map(|p| p[0] as f32 / 255.0)
+                    .collect::<Vec<_>>();
+                for mask in masks {
+                    for (value, p) in values.iter_mut().zip(mask.chunks_exact(4)) {
+                        *value *= p[0] as f32 / 255.0;
+                    }
+                }
+                values
+            });
+            gpu_layers.push(efude_gpu::GpuCompositeLayer {
+                pixels: efude_canvas::tone_display_tile(
+                    layer,
+                    self.doc.dpi,
+                    tile_x,
+                    tile_y,
+                    (0, 0),
+                    pixels,
+                ),
+                coverage,
+                opacity: plan.opacity,
+                blend_mode: layer.blend as u32,
+                linear_blend: layer.linear_blend,
+                clipping: layer.clipping,
+                background: false,
+                layer_color: layer.layer_color,
+            });
+        }
+        if gpu_layers.len() > 200 {
+            return None;
+        }
+        Some((width, height, gpu_layers))
+    }
+}
+
 /// Counts shown in the tools panel so pressure problems can be diagnosed
 /// without a debugger: tablet samples used, tablet samples that landed
 /// outside the canvas, and pressure-less window-input fallbacks.
@@ -2055,139 +2206,13 @@ impl EfudeApp {
             _ => self.layer_reference_pixels(self.selected_layer),
         }
     }
+    #[cfg(test)]
     fn prepare_gpu_composite_tile(
         &self,
         tile_x: u32,
         tile_y: u32,
-    ) -> Option<(u32, u32, Vec<efude_gpu::GpuCompositeLayer>)> {
-        let origin_x = tile_x.checked_mul(efude_canvas::TILE_SIZE)?;
-        let origin_y = tile_y.checked_mul(efude_canvas::TILE_SIZE)?;
-        if origin_x >= self.doc.width || origin_y >= self.doc.height {
-            return None;
-        }
-        let width = efude_canvas::TILE_SIZE.min(self.doc.width - origin_x);
-        let height = efude_canvas::TILE_SIZE.min(self.doc.height - origin_y);
-        let indices = self
-            .doc
-            .layers
-            .iter()
-            .enumerate()
-            .map(|(index, layer)| (layer.id, index))
-            .collect::<std::collections::HashMap<_, _>>();
-        let mut gpu_layers = Vec::new();
-        if let Some(guide) = self
-            .doc
-            .guide
-            .as_ref()
-            .filter(|guide| guide.visible && guide.is_valid())
-        {
-            let mut pixels =
-                vec![0; (efude_canvas::TILE_SIZE * efude_canvas::TILE_SIZE * 4) as usize];
-            for y in 0..height {
-                for x in 0..width {
-                    if let Some(sample) = guide.sample(origin_x + x, origin_y + y) {
-                        let index = ((y * efude_canvas::TILE_SIZE + x) * 4) as usize;
-                        pixels[index..index + 4].copy_from_slice(&sample);
-                    }
-                }
-            }
-            gpu_layers.push(efude_gpu::GpuCompositeLayer {
-                pixels,
-                coverage: vec![1.0; (efude_canvas::TILE_SIZE * efude_canvas::TILE_SIZE) as usize],
-                opacity: guide.opacity,
-                blend_mode: 0,
-                linear_blend: false,
-                clipping: false,
-                background: true,
-                layer_color: None,
-            });
-        }
-        for layer in self
-            .doc
-            .layers
-            .iter()
-            .filter(|layer| layer.kind == LayerKind::Raster)
-        {
-            let Some(pixels) = layer.pixels.tile_data(tile_x, tile_y) else {
-                continue;
-            };
-            let mut visible = layer.visible;
-            let mut opacity = layer.opacity.clamp(0.0, 1.0);
-            let mut ancestor_masks = Vec::new();
-            let mut parent = layer.parent_id;
-            let mut depth = 0;
-            while let Some(id) = parent {
-                if depth >= self.doc.layers.len() {
-                    break;
-                }
-                depth += 1;
-                let Some(group) = indices.get(&id).map(|index| &self.doc.layers[*index]) else {
-                    break;
-                };
-                visible &= group.visible;
-                opacity *= group.opacity.clamp(0.0, 1.0);
-                if let Some(mask) = &group.mask {
-                    ancestor_masks.push(mask);
-                }
-                parent = group.parent_id;
-            }
-            if !visible {
-                continue;
-            }
-            let mut mask_tiles = ancestor_masks
-                .iter()
-                .filter_map(|mask| mask.tile_data(tile_x, tile_y))
-                .collect::<Vec<_>>();
-            if let Some(mask) = &layer.mask
-                && let Some(tile) = mask.tile_data(tile_x, tile_y)
-            {
-                mask_tiles.push(tile);
-            }
-            let mut coverage = vec![1.0f32; (efude_canvas::TILE_SIZE.pow(2)) as usize];
-            for mask in mask_tiles {
-                for (index, value) in coverage.iter_mut().enumerate() {
-                    *value *= mask[index * 4] as f32 / 255.0;
-                }
-            }
-            let blend_mode = match layer.blend {
-                BlendMode::Normal => 0,
-                BlendMode::Multiply => 1,
-                BlendMode::Screen => 2,
-                BlendMode::Overlay => 3,
-                BlendMode::Darken => 4,
-                BlendMode::Lighten => 5,
-                BlendMode::ColorDodge => 6,
-                BlendMode::ColorBurn => 7,
-                BlendMode::HardLight => 8,
-                BlendMode::SoftLight => 9,
-                BlendMode::Difference => 10,
-                BlendMode::Exclusion => 11,
-                BlendMode::Add => 12,
-                BlendMode::Subtract => 13,
-            };
-            gpu_layers.push(efude_gpu::GpuCompositeLayer {
-                pixels: efude_canvas::tone_display_tile(
-                    layer,
-                    self.doc.dpi,
-                    tile_x,
-                    tile_y,
-                    (0, 0),
-                    pixels,
-                )
-                .into_owned(),
-                coverage,
-                opacity,
-                blend_mode,
-                linear_blend: layer.linear_blend,
-                clipping: layer.clipping,
-                background: false,
-                layer_color: layer.layer_color,
-            });
-        }
-        if gpu_layers.len() > 200 {
-            return None;
-        }
-        Some((width, height, gpu_layers))
+    ) -> Option<(u32, u32, Vec<efude_gpu::GpuCompositeLayer<'_>>)> {
+        GpuCompositeFrame::new(&self.doc).prepare_gpu_composite_tile(tile_x, tile_y)
     }
     fn ensure_gpu_canvas_surface(&mut self) -> bool {
         if self.gpu_canvas_disabled {
@@ -2313,6 +2338,8 @@ impl EfudeApp {
                 .write()
                 .free_texture(&surface.texture_id);
         }
+        // Drop the cached bindings and their texture and buffer references.
+        self.gpu_dab_pipeline = None;
         self.gpu_canvas_disabled = true;
     }
     fn update_gpu_canvas_surface(&mut self, full_refresh: bool) -> bool {
@@ -2340,25 +2367,13 @@ impl EfudeApp {
             self.gpu_dab_pipeline.as_ref(),
             self.gpu_canvas_surface.as_ref(),
         ) {
-            // Pixel and coverage inputs each occupy 4 bytes per tile pixel per
-            // layer. Bound flattened input data per GPU submission during an
-            // 8K full refresh instead of retaining every tile's stack at once.
-            const GPU_COMPOSITE_INPUT_BUDGET: usize = 128 * 1024 * 1024;
-            let layer_count = self
-                .doc
-                .layers
-                .iter()
-                .filter(|layer| layer.kind == LayerKind::Raster)
-                .count()
-                + usize::from(self.doc.guide.as_ref().is_some_and(|guide| guide.visible));
-            let layer_count = layer_count.clamp(1, 200);
-            let bytes_per_tile = (efude_canvas::TILE_SIZE as usize).pow(2) * 8 * layer_count;
-            let max_batch_tiles = (GPU_COMPOSITE_INPUT_BUDGET / bytes_per_tile).max(1);
-            for tile_batch in tiles.chunks(max_batch_tiles) {
+            let frame = GpuCompositeFrame::new(&self.doc);
+            let checker = self.display_checker();
+            for tile_batch in tiles.chunks(frame.batch_size()) {
                 let mut composite_tiles = Vec::with_capacity(tile_batch.len());
                 for &(tile_x, tile_y) in tile_batch {
                     let Some((width, height, layers)) =
-                        self.prepare_gpu_composite_tile(tile_x, tile_y)
+                        frame.prepare_gpu_composite_tile(tile_x, tile_y)
                     else {
                         failed = true;
                         break;
@@ -2368,11 +2383,11 @@ impl EfudeApp {
                         tile_y * efude_canvas::TILE_SIZE,
                     ];
                     composite_tiles.push(efude_gpu::GpuCompositeTileInput {
-                        layers,
+                        layers: layers.into(),
                         width,
                         height,
                         origin,
-                        checker: self.display_checker(),
+                        checker,
                     });
                 }
                 if failed {
@@ -6643,6 +6658,60 @@ mod gesture_command_tests;
 mod golden_tests;
 #[cfg(test)]
 mod layer_operation_tests;
+#[cfg(test)]
+mod gpu_frame_tests {
+    use super::*;
+    use efude_canvas::{Layer, TilePixels};
+    use std::borrow::Cow;
+
+    #[test]
+    fn sparse_masks_and_inherited_properties_are_resolved_per_frame() {
+        let mut doc = Document::new(257, 1);
+        let mask = |v| {
+            let mut pixels = TilePixels::new(257, 1);
+            pixels.set_pixel(0, 0, [v; 4]);
+            pixels
+        };
+        let layer = &mut doc.layers[0];
+        layer.pixels.set_pixel(0, 0, [10, 20, 30, 255]);
+        layer.pixels.set_pixel(256, 0, [40, 50, 60, 255]);
+        layer.mask = Some(mask(64));
+        layer.opacity = 0.75;
+        layer.parent_id = Some(2);
+        let mut folder = Layer::new(2, "folder", 257, 1);
+        folder.kind = LayerKind::Folder;
+        folder.opacity = 0.5;
+        folder.mask = Some(mask(128));
+        doc.layers.push(folder);
+
+        let frame = GpuCompositeFrame::new(&doc);
+        let (_, _, left) = frame.prepare_gpu_composite_tile(0, 0).unwrap();
+        assert_eq!(left[0].opacity, 0.375);
+        assert_eq!(
+            left[0].coverage.as_ref().unwrap()[0],
+            (128.0 / 255.0) * (64.0 / 255.0)
+        );
+        let (w, h, right) = frame.prepare_gpu_composite_tile(1, 0).unwrap();
+        assert_eq!((w, h), (1, 1));
+        assert!(right[0].coverage.is_none());
+        assert!(matches!(right[0].pixels, Cow::Borrowed(_)));
+        assert_eq!(
+            right[0].pixels.as_ptr(),
+            doc.layers[0].pixels.tile_data(1, 0).unwrap().as_ptr()
+        );
+
+        doc.layers[1].visible = false;
+        assert!(GpuCompositeFrame::new(&doc).layers.is_empty());
+        doc.layers[1].visible = true;
+        doc.layers[0].tone = Some(Default::default());
+        let (_, _, toned) = GpuCompositeFrame::new(&doc)
+            .prepare_gpu_composite_tile(1, 0)
+            .unwrap();
+        assert!(matches!(toned[0].pixels, Cow::Owned(_)));
+        assert!(toned[0].coverage.is_none());
+    }
+}
+
 #[cfg(test)]
 mod id_boundary_tests {
     use super::*;
