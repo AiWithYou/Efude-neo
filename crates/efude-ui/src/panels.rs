@@ -783,92 +783,100 @@ impl EfudeApp {
         );
     }
 
+    fn navigator_image(
+        &mut self,
+        ctx: &egui::Context,
+        page: Rect,
+        density: f32,
+    ) -> egui::TextureId {
+        // A viewport texture covers only part of the page. Its previous
+        // full-page surface and mip chain may belong to another document.
+        if !self.needs_viewport_texture(ctx) && self.canvas_region.is_none() {
+            self.absorb_history_tile_changes();
+            let shared = self.gpu_canvas_texture().or_else(|| {
+                if self.canvas_texture_dirty || !self.dirty_canvas_tiles.is_empty() {
+                    return None;
+                }
+                let texture = self.canvas_texture.as_ref()?;
+                if texture.size() != [self.doc.width as usize, self.doc.height as usize] {
+                    return None;
+                }
+                self.cpu_mips.texture_for(ctx, density)
+            });
+            if let Some(texture) = shared {
+                self.navigator_texture = None;
+                self.navigator_texture_dirty = false;
+                return texture;
+            }
+        }
+        let region = shape_gradient::PreviewRegion::new(page, density, self.max_texture_side(ctx));
+        if !self.navigator_texture_dirty
+            && let Some(texture) = &self.navigator_texture
+            && texture.size() == region.size
+        {
+            return texture.id();
+        }
+        let image = self.display_region(region);
+        self.navigator_texture_dirty = false;
+        if let Some(texture) = &mut self.navigator_texture {
+            texture.set(image, egui::TextureOptions::LINEAR);
+            texture.id()
+        } else {
+            self.navigator_texture
+                .insert(ctx.load_texture("navigator", image, egui::TextureOptions::LINEAR))
+                .id()
+        }
+    }
+
     /// Navigator thumbnail.
-    #[allow(unused_variables)]
     pub(crate) fn navigator_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let english = self.language_english;
         ui.collapsing(self.text("ナビゲーター", "Navigator"), |ui| {
             let page = Rect::from_min_size(
                 Pos2::ZERO,
                 Vec2::new(self.doc.width as f32, self.doc.height as f32),
             );
-            let oversized = self.needs_viewport_texture(ctx);
-            let mut scale = ui.available_width() / page.width();
-            if oversized {
-                let height = ui.available_height().min(ctx.screen_rect().height());
-                scale = scale.min(height / page.height());
-            }
+            let available = ui.available_size().min(ctx.screen_rect().size());
+            let scale = (available.x / page.width()).min(available.y / page.height());
             let display_size = (page.size() * scale).max(Vec2::splat(1.));
-            let region = oversized.then(|| {
-                shape_gradient::PreviewRegion::new(
-                    page,
-                    scale * ctx.pixels_per_point(),
-                    self.max_texture_side(ctx),
-                )
-            });
-            let size = region.map_or([self.doc.width as usize, self.doc.height as usize], |r| {
-                r.size
-            });
-            if self.navigator_texture_dirty
-                || self
-                    .navigator_texture
-                    .as_ref()
-                    .is_none_or(|t| t.size() != size)
+            let texture = self.navigator_image(ctx, page, scale * ctx.pixels_per_point());
+            let (response, painter) =
+                ui.allocate_painter(display_size, egui::Sense::click_and_drag());
+            let r = response.rect;
+            painter.image(
+                texture,
+                r,
+                egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1., 1.)),
+                Color32::WHITE,
+            );
+            let (viewport, fit, _) = self.canvas_viewport;
+            let available = if viewport.is_positive() {
+                viewport.size()
+            } else {
+                ctx.screen_rect().size() - Vec2::new(390., 100.)
+            };
+            let scale = fit * self.zoom;
+            let fw = (available.x / (self.doc.width as f32 * scale)).clamp(0., 1.);
+            let fh = (available.y / (self.doc.height as f32 * scale)).clamp(0., 1.);
+            let center = Pos2::new(
+                r.left() + self.navigator_center.x / self.doc.width as f32 * r.width(),
+                r.top() + self.navigator_center.y / self.doc.height as f32 * r.height(),
+            );
+            painter.rect_stroke(
+                Rect::from_center_size(center, Vec2::new(r.width() * fw, r.height() * fh)),
+                0.,
+                Stroke::new(1.5, Color32::YELLOW),
+                egui::StrokeKind::Inside,
+            );
+            if (response.clicked() || response.dragged())
+                && response.interact_pointer_pos().is_some()
             {
-                let image = if let Some(region) = region {
-                    self.display_region(region)
-                } else {
-                    let merged = efude_canvas::composite_display(&self.doc, self.display_checker());
-                    egui::ColorImage::from_rgba_unmultiplied(size, &merged)
-                };
-                if let Some(tex) = &mut self.navigator_texture {
-                    tex.set(image, egui::TextureOptions::LINEAR);
-                } else {
-                    self.navigator_texture =
-                        Some(ctx.load_texture("navigator", image, egui::TextureOptions::LINEAR));
-                }
-                self.navigator_texture_dirty = false;
-            }
-            if let Some(tex) = &self.navigator_texture {
-                let (response, painter) =
-                    ui.allocate_painter(display_size, egui::Sense::click_and_drag());
-                let r = response.rect;
-                painter.image(
-                    tex.id(),
-                    r,
-                    egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1., 1.)),
-                    Color32::WHITE,
+                let p = response.interact_pointer_pos().unwrap();
+                self.navigator_center = Vec2::new(
+                    ((p.x - r.left()) / r.width() * self.doc.width as f32)
+                        .clamp(0., self.doc.width as f32),
+                    ((p.y - r.top()) / r.height() * self.doc.height as f32)
+                        .clamp(0., self.doc.height as f32),
                 );
-                let (viewport, fit, _) = self.canvas_viewport;
-                let available = if viewport.is_positive() {
-                    viewport.size()
-                } else {
-                    ctx.screen_rect().size() - Vec2::new(390., 100.)
-                };
-                let scale = fit * self.zoom;
-                let fw = (available.x / (self.doc.width as f32 * scale)).clamp(0., 1.);
-                let fh = (available.y / (self.doc.height as f32 * scale)).clamp(0., 1.);
-                let center = Pos2::new(
-                    r.left() + self.navigator_center.x / self.doc.width as f32 * r.width(),
-                    r.top() + self.navigator_center.y / self.doc.height as f32 * r.height(),
-                );
-                painter.rect_stroke(
-                    Rect::from_center_size(center, Vec2::new(r.width() * fw, r.height() * fh)),
-                    0.,
-                    Stroke::new(1.5, Color32::YELLOW),
-                    egui::StrokeKind::Inside,
-                );
-                if (response.clicked() || response.dragged())
-                    && response.interact_pointer_pos().is_some()
-                {
-                    let p = response.interact_pointer_pos().unwrap();
-                    self.navigator_center = Vec2::new(
-                        ((p.x - r.left()) / r.width() * self.doc.width as f32)
-                            .clamp(0., self.doc.width as f32),
-                        ((p.y - r.top()) / r.height() * self.doc.height as f32)
-                            .clamp(0., self.doc.height as f32),
-                    );
-                }
             }
         });
     }
@@ -3432,3 +3440,101 @@ pub(crate) fn pressure_curve_editor(
 const ZOOM_LEVELS: [f32; 10] = [
     10.0, 12.5, 25.0, 50.0, 75.0, 100.0, 200.0, 300.0, 400.0, 500.0,
 ];
+
+#[cfg(test)]
+mod navigator_tests {
+    use super::*;
+
+    #[test]
+    fn cpu_preview_is_panel_sized_even_below_the_texture_limit() {
+        let mut app = EfudeApp::default();
+        app.doc = Document::new(4096, 2048);
+        let page = Rect::from_min_size(Pos2::ZERO, Vec2::new(4096., 2048.));
+        let ctx = egui::Context::default();
+        for (size, changed) in [(190, true), (190, false), (240, true)] {
+            let input = egui::RawInput {
+                max_texture_side: Some(8192),
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| {
+                assert!(!app.needs_viewport_texture(ctx));
+                app.navigator_image(ctx, page, size as f32 / page.width());
+            });
+            let tex = app.navigator_texture.as_ref().unwrap();
+            assert_eq!(tex.size(), [size, size / 2]);
+            assert_eq!(
+                output
+                    .textures_delta
+                    .set
+                    .iter()
+                    .any(|(id, _)| *id == tex.id()),
+                changed
+            );
+        }
+    }
+
+    #[test]
+    fn navigator_uses_cpu_mips_only_for_a_current_full_canvas() {
+        let mut app = EfudeApp::default();
+        app.doc = Document::new(128, 64);
+        let ctx = egui::Context::default();
+        let page = Rect::from_min_size(Pos2::ZERO, Vec2::new(128., 64.));
+        let _ = ctx.run(Default::default(), |ctx| {
+            app.canvas_texture = Some(ctx.load_texture(
+                "canvas",
+                egui::ColorImage::new([128, 64], Color32::WHITE),
+                display::CANVAS_TEXTURE,
+            ));
+            app.cpu_mips
+                .update_block(&vec![255; 128 * 64 * 4], 128, 64, 0, 0, (128, 64));
+            app.canvas_texture_dirty = false;
+            let mip = app.cpu_mips.texture_for(ctx, 0.25).unwrap();
+            assert_eq!(app.navigator_image(ctx, page, 0.25), mip);
+            assert!(app.navigator_texture.is_none());
+            app.dirty_canvas_tiles.insert((0, 0));
+            assert_ne!(app.navigator_image(ctx, page, 0.25), mip);
+            app.dirty_canvas_tiles.clear();
+            app.canvas_region = Some(shape_gradient::PreviewRegion::new(page, 0.25, 128));
+            assert_ne!(app.navigator_image(ctx, page, 0.25), mip);
+        });
+    }
+
+    #[test]
+    fn navigator_reuses_gpu_surface_and_refreshes_pending_tiles() {
+        use eframe::egui_wgpu::{RenderState, WgpuError};
+        let state = match pollster::block_on(RenderState::create(
+            &Default::default(),
+            &wgpu::Instance::default(),
+            None,
+            None,
+            1,
+            false,
+        )) {
+            Ok(state) => state,
+            Err(WgpuError::NoSuitableAdapterFound(_)) => return,
+            Err(error) => panic!("{error}"),
+        };
+        eprintln!("Navigator adapter: {}", state.adapter.get_info().name);
+        let mut app = EfudeApp::default();
+        app.doc = Document::new(128, 64);
+        let page = Rect::from_min_size(Pos2::ZERO, Vec2::new(128., 64.));
+        app.gpu_dab_pipeline =
+            Some(efude_gpu::GpuDabPipeline::new(&state.device, &state.queue).unwrap());
+        app.gpu_render_state = Some(state);
+        let ctx = egui::Context::default();
+        let _ = ctx.run(Default::default(), |ctx| {
+            let id = app.gpu_canvas_texture().unwrap();
+            app.history.begin();
+            app.history.record_tile(&app.doc.layers[0], 0, 0);
+            app.doc.layers[0].pixels.set_pixel(5, 5, [0, 0, 0, 255]);
+            app.history.commit();
+            app.navigator_texture_dirty = true;
+            assert_eq!(app.navigator_image(ctx, page, 0.25), id);
+            assert!(app.history.take_changed_tiles().is_empty());
+            assert!(app.dirty_canvas_tiles.is_empty());
+            assert!(app.navigator_texture.is_none());
+            app.gpu_canvas_disabled = true;
+            assert_ne!(app.navigator_image(ctx, page, 0.25), id);
+        });
+    }
+}
