@@ -27,6 +27,70 @@ fn outline_cache_id() -> egui::Id {
     egui::Id::new("efude-selection-outline")
 }
 
+impl GpuCanvasSurface {
+    /// wgpu 24 passes the texture's storage usage to single-mip DX12 views,
+    /// even when their descriptor restricts usage. An sRGB UAV loses the
+    /// device. Only sample sRGB across multiple mips, and let the first full
+    /// composite write every tile (including empty ones) instead of clearing.
+    fn new_dx12(
+        state: &eframe::egui_wgpu::RenderState,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, wgpu::Error> {
+        let device = &state.device;
+        let levels = canvas_mip_levels(width, height);
+        device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("efude-dx12-canvas"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: levels.max(2),
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[wgpu::TextureFormat::Rgba8UnormSrgb],
+        });
+        let storage_view = texture.create_view(&wgpu::TextureViewDescriptor {
+            mip_level_count: Some(1),
+            usage: Some(wgpu::TextureUsages::STORAGE_BINDING),
+            ..Default::default()
+        });
+        let sample_view = texture.create_view(&wgpu::TextureViewDescriptor {
+            format: Some(wgpu::TextureFormat::Rgba8UnormSrgb),
+            usage: Some(wgpu::TextureUsages::TEXTURE_BINDING),
+            ..Default::default()
+        });
+        let mut renderer = state.renderer.write();
+        let texture_id = renderer.register_native_texture_with_sampler_options(
+            device,
+            &sample_view,
+            wgpu::SamplerDescriptor {
+                mag_filter: wgpu::FilterMode::Nearest,
+                min_filter: wgpu::FilterMode::Linear,
+                mipmap_filter: wgpu::FilterMode::Linear,
+                // The extra level on small canvases is only for view creation.
+                lod_max_clamp: (levels - 1) as f32,
+                ..Default::default()
+            },
+        );
+        if let Some(error) = pollster::block_on(device.pop_error_scope()) {
+            renderer.free_texture(&texture_id);
+            return Err(error);
+        }
+        Ok(Self {
+            texture,
+            storage_view,
+            texture_id,
+            width,
+            height,
+        })
+    }
+}
+
 impl EfudeApp {
     fn outline_runs(&self, ctx: &egui::Context, visible: VisibleRange, step: usize) -> OutlineRuns {
         let key = OutlineKey {
@@ -851,10 +915,34 @@ impl EfudeApp {
         if self.gpu_canvas_disabled || self.gpu_dab_pipeline.is_none() {
             return None;
         }
-        let full_refresh = self.canvas_texture_dirty
-            || self.gpu_canvas_surface.as_ref().is_none_or(|surface| {
-                surface.width != self.doc.width || surface.height != self.doc.height
-            });
+        let (width, height) = (self.doc.width, self.doc.height);
+        let needs_surface = self
+            .gpu_canvas_surface
+            .as_ref()
+            .is_none_or(|surface| surface.width != width || surface.height != height);
+        if needs_surface
+            && let Some(state) = &self.gpu_render_state
+            && state.adapter.get_info().backend == wgpu::Backend::Dx12
+        {
+            if let Some(old) = self.gpu_canvas_surface.take() {
+                state.renderer.write().free_texture(&old.texture_id);
+            }
+            // A single pixel cannot have a second mip. Use the CPU preview
+            // for this document without disabling GPU display for the next.
+            if width.max(height) == 1 {
+                return None;
+            }
+            match GpuCanvasSurface::new_dx12(state, width, height) {
+                Ok(surface) => self.gpu_canvas_surface = Some(surface),
+                Err(error) => {
+                    eprintln!("efude: DX12 canvas surface: {error}");
+                    self.disable_gpu_canvas();
+                    self.canvas_texture_dirty = true;
+                    return None;
+                }
+            }
+        }
+        let full_refresh = self.canvas_texture_dirty || needs_surface;
         if (full_refresh || !self.dirty_canvas_tiles.is_empty())
             && !self.update_gpu_canvas_surface(full_refresh)
         {

@@ -3499,31 +3499,39 @@ mod navigator_tests {
         });
     }
 
-    #[test]
-    fn navigator_reuses_gpu_surface_and_refreshes_pending_tiles() {
+    fn navigator_gpu_app(setup: eframe::egui_wgpu::WgpuSetupCreateNew) -> Option<EfudeApp> {
         use eframe::egui_wgpu::{RenderState, WgpuError};
+        let instance = wgpu::Instance::new(&setup.instance_descriptor);
+        let config = eframe::egui_wgpu::WgpuConfiguration {
+            wgpu_setup: setup.into(),
+            ..Default::default()
+        };
         let state = match pollster::block_on(RenderState::create(
-            &Default::default(),
-            &wgpu::Instance::default(),
-            None,
-            None,
-            1,
-            false,
+            &config, &instance, None, None, 1, false,
         )) {
             Ok(state) => state,
-            Err(WgpuError::NoSuitableAdapterFound(_)) => return,
+            Err(WgpuError::NoSuitableAdapterFound(_)) => return None,
             Err(error) => panic!("{error}"),
         };
-        eprintln!("Navigator adapter: {}", state.adapter.get_info().name);
+        let info = state.adapter.get_info();
+        eprintln!("Navigator adapter: {} ({:?})", info.name, info.backend);
         let mut app = EfudeApp::default();
-        app.doc = Document::new(128, 64);
-        let page = Rect::from_min_size(Pos2::ZERO, Vec2::new(128., 64.));
         app.gpu_dab_pipeline =
             Some(efude_gpu::GpuDabPipeline::new(&state.device, &state.queue).unwrap());
         app.gpu_render_state = Some(state);
+        Some(app)
+    }
+
+    #[test]
+    fn navigator_reuses_gpu_surface_and_refreshes_pending_tiles() {
+        let Some(mut app) = navigator_gpu_app(Default::default()) else {
+            return;
+        };
+        app.doc = Document::new(128, 64);
+        let page = Rect::from_min_size(Pos2::ZERO, Vec2::new(128., 64.));
         let ctx = egui::Context::default();
         let _ = ctx.run(Default::default(), |ctx| {
-            let id = app.gpu_canvas_texture().unwrap();
+            let id = app.gpu_canvas_texture().expect("initial GPU canvas");
             app.history.begin();
             app.history.record_tile(&app.doc.layers[0], 0, 0);
             app.doc.layers[0].pixels.set_pixel(5, 5, [0, 0, 0, 255]);
@@ -3535,6 +3543,53 @@ mod navigator_tests {
             assert!(app.navigator_texture.is_none());
             app.gpu_canvas_disabled = true;
             assert_ne!(app.navigator_image(ctx, page, 0.25), id);
+        });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn navigator_creates_and_resizes_dx12_surfaces() {
+        // Exercise the Windows runner's software adapter even on PCs where
+        // the default adapter uses Vulkan.
+        let setup = eframe::egui_wgpu::WgpuSetupCreateNew {
+            instance_descriptor: wgpu::InstanceDescriptor {
+                backends: wgpu::Backends::DX12,
+                ..Default::default()
+            },
+            native_adapter_selector: Some(std::sync::Arc::new(|adapters, _| {
+                adapters
+                    .iter()
+                    .min_by_key(|a| a.get_info().device_type != wgpu::DeviceType::Cpu)
+                    .cloned()
+                    .ok_or_else(|| "no DX12 adapter".into())
+            })),
+            ..Default::default()
+        };
+        let Some(mut app) = navigator_gpu_app(setup) else {
+            return;
+        };
+        let ctx = egui::Context::default();
+        let _ = ctx.run(Default::default(), |ctx| {
+            for (w, h) in [(128, 64), (8, 4), (1, 1), (64, 128)] {
+                let previous = app.gpu_canvas_surface.as_ref().map(|s| s.texture_id);
+                app.doc = Document::new(w, h);
+                app.canvas_texture_dirty = true;
+                app.navigator_texture_dirty = true;
+                let page = Rect::from_min_size(Pos2::ZERO, Vec2::new(w as f32, h as f32));
+                let id = app.navigator_image(ctx, page, 0.25);
+                assert!(!app.gpu_canvas_disabled);
+                if (w, h) == (1, 1) {
+                    assert_eq!(id, app.navigator_texture.as_ref().unwrap().id());
+                    assert!(app.gpu_canvas_surface.is_none());
+                } else {
+                    assert_eq!(app.gpu_canvas_texture(), Some(id));
+                    assert!(app.navigator_texture.is_none());
+                }
+                if let Some(old) = previous {
+                    let state = app.gpu_render_state.as_ref().unwrap();
+                    assert!(state.renderer.read().texture(&old).is_none());
+                }
+            }
         });
     }
 }
