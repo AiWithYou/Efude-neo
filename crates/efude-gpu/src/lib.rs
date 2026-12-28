@@ -5,6 +5,8 @@
 
 mod cover;
 pub use cover::GpuCover;
+use std::borrow::Cow;
+use std::sync::Mutex;
 
 /// Builds one mip level from the level above it: each pixel is the mean of
 /// the 2×2 pixels it covers, averaged in linear light.
@@ -59,9 +61,9 @@ struct CompositeParams {
     extent: vec2<u32>,
     // Square size of the transparency checkerboard (0: white backdrop).
     checker: u32,
-    _padding0: u32,
-    _padding1: u32,
-    _padding2: u32,
+    first_layer: u32,
+    layer_count: u32,
+    first_mask: u32,
 }
 @group(0) @binding(0) var<storage, read> layer_pixels: array<u32>;
 @group(0) @binding(1) var<storage, read> layer_coverage: array<f32>;
@@ -70,6 +72,7 @@ struct CompositeParams {
 @group(0) @binding(4) var<uniform> params: CompositeParams;
 // The grey squares of the checkerboard (`efude_canvas::CHECKER_GREY`).
 const CHECKER_GREY: f32 = 214.0;
+const HAS_MASK: u32 = 16u;
 
 fn to_linear(c: f32) -> f32 {
     if (c <= 0.04045) { return c / 12.92; }
@@ -144,7 +147,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         }
     }
     var base_alpha = 0.0;
-    for (var i = 0u; i < arrayLength(&layer_info); i += 1u) {
+    var mask_index = params.first_mask;
+    for (var i = params.first_layer; i < params.first_layer + params.layer_count; i += 1u) {
         let info = layer_info[i];
         let packed = layer_pixels[i * 65536u + pixel_index];
         var source = vec3<f32>(
@@ -159,7 +163,11 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             source = floor((tint + (1.0 - tint) * luma) * 255.0 + 0.5) / 255.0;
         }
         let source_alpha = f32((packed >> 24u) & 255u) / 255.0;
-        var alpha = source_alpha * info.opacity * layer_coverage[i * 65536u + pixel_index];
+        var alpha = source_alpha * info.opacity;
+        if ((info.flags & HAS_MASK) != 0u) {
+            alpha *= layer_coverage[mask_index * 65536u + pixel_index];
+            mask_index += 1u;
+        }
         let clipping = (info.flags & 1u) != 0u;
         let linear = (info.flags & 2u) != 0u;
         if (clipping) { alpha *= base_alpha; }
@@ -180,11 +188,11 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 "#;
 
 #[derive(Clone)]
-pub struct GpuCompositeLayer {
+pub struct GpuCompositeLayer<'a> {
     /// Complete 256×256 RGBA8 tile, in the order the document displays layers.
-    pub pixels: Vec<u8>,
-    /// Per-pixel mask coverage after applying the layer and ancestor masks.
-    pub coverage: Vec<f32>,
+    pub pixels: Cow<'a, [u8]>,
+    /// Combined layer and ancestor coverage, or None for full coverage.
+    pub coverage: Option<Vec<f32>>,
     pub opacity: f32,
     /// Blend-mode index in the `BlendMode` declaration order.
     pub blend_mode: u32,
@@ -195,14 +203,96 @@ pub struct GpuCompositeLayer {
     pub layer_color: Option<[u8; 3]>,
 }
 
-pub struct GpuCompositeTileInput {
-    pub layers: Vec<GpuCompositeLayer>,
+impl GpuCompositeLayer<'_> {
+    /// Four 32-bit words in the same order as WGSL LayerInfo.
+    fn metadata(&self) -> [[u8; 4]; 4] {
+        let flags = u32::from(self.clipping)
+            | (u32::from(self.linear_blend) << 1)
+            | (u32::from(self.background) << 2)
+            | (u32::from(self.layer_color.is_some()) << 3)
+            | if self.coverage.is_some() { HAS_MASK } else { 0 };
+        let [r, g, b] = self.layer_color.unwrap_or_default();
+        [
+            self.opacity.to_le_bytes(),
+            self.blend_mode.to_le_bytes(),
+            flags.to_le_bytes(),
+            [r, g, b, 0],
+        ]
+    }
+}
+
+pub struct GpuCompositeTileInput<'a> {
+    pub layers: Cow<'a, [GpuCompositeLayer<'a>]>,
     pub width: u32,
     pub height: u32,
     pub origin: [u32; 2],
     /// Square size of the transparency checkerboard behind the picture, in
     /// document pixels (0: white).
     pub checker: u32,
+}
+
+const TILE_PIXELS: usize = 256 * 256;
+const PLANE_BYTES: u64 = TILE_PIXELS as u64 * 4;
+const HAS_MASK: u32 = 1 << 4;
+
+// A bind group holds the old buffer alive, so invalidate it whenever one
+// of its buffers grows. Each caller checks the device limits before reserving.
+fn reserve_buffer<'a, T>(
+    device: &wgpu::Device,
+    slot: &'a mut Option<wgpu::Buffer>,
+    bindings: &mut Option<T>,
+    label: &'static str,
+    size: u64,
+    usage: wgpu::BufferUsages,
+) -> &'a wgpu::Buffer {
+    if slot.as_ref().is_some_and(|buffer| buffer.size() < size) {
+        *bindings = None;
+        *slot = None;
+    }
+    slot.get_or_insert_with(|| {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size,
+            usage: usage | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    })
+}
+
+fn staging<'a>(
+    queue: &'a wgpu::Queue,
+    buffer: &'a wgpu::Buffer,
+    size: u64,
+) -> Result<wgpu::QueueWriteBufferView<'a>, String> {
+    let size = wgpu::BufferSize::new(size).ok_or("empty GPU upload")?;
+    queue
+        .write_buffer_with(buffer, 0, size)
+        .ok_or_else(|| "GPU upload failed".into())
+}
+
+fn uniform_binding(buffer: &wgpu::Buffer, size: u64) -> wgpu::BindingResource<'_> {
+    wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+        buffer,
+        offset: 0,
+        size: wgpu::BufferSize::new(size),
+    })
+}
+
+#[derive(Default)]
+#[cfg_attr(test, derive(Clone, Debug, PartialEq))]
+struct CompositeBuffers {
+    pixels: Option<wgpu::Buffer>,
+    coverage: Option<wgpu::Buffer>,
+    metadata: Option<wgpu::Buffer>,
+    params: Option<wgpu::Buffer>,
+    binding: Option<(wgpu::TextureView, wgpu::BindGroup)>,
+}
+
+#[derive(Default)]
+#[cfg_attr(test, derive(Clone, Debug, PartialEq))]
+struct MipBuffers {
+    params: Option<wgpu::Buffer>,
+    bindings: Option<(wgpu::Texture, Vec<wgpu::BindGroup>)>,
 }
 
 /// GPU layer compositing for the canvas display. (Stroke painting on the
@@ -212,6 +302,9 @@ pub struct GpuDabPipeline {
     composite_pipeline: wgpu::ComputePipeline,
     mip_layout: wgpu::BindGroupLayout,
     mip_pipeline: wgpu::ComputePipeline,
+    // Keep writes and submission together for each set of reusable buffers.
+    composite: Mutex<CompositeBuffers>,
+    mips: Mutex<MipBuffers>,
     device: wgpu::Device,
     queue: wgpu::Queue,
 }
@@ -267,7 +360,7 @@ impl GpuDabPipeline {
                     visibility: wgpu::ShaderStages::COMPUTE,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
+                        has_dynamic_offset: true,
                         min_binding_size: wgpu::BufferSize::new(32),
                     },
                     count: None,
@@ -320,7 +413,7 @@ impl GpuDabPipeline {
                     visibility: wgpu::ShaderStages::COMPUTE,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
+                        has_dynamic_offset: true,
                         min_binding_size: wgpu::BufferSize::new(16),
                     },
                     count: None,
@@ -349,6 +442,8 @@ impl GpuDabPipeline {
             composite_pipeline,
             mip_layout,
             mip_pipeline,
+            composite: Mutex::default(),
+            mips: Mutex::default(),
             device: device.clone(),
             queue: queue.clone(),
         };
@@ -362,29 +457,82 @@ impl GpuDabPipeline {
     /// storage and texture binding) under the level-0 rectangles `rects`
     /// (`[x0, y0, x1, y1)`), so the canvas stays smooth when zoomed out.
     pub fn update_mips(&self, texture: &wgpu::Texture, rects: &[[u32; 4]]) -> Result<(), String> {
-        use wgpu::util::DeviceExt;
         let levels = texture.mip_level_count();
         if levels < 2 || rects.is_empty() {
             return Ok(());
         }
-        self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let limits = self.device.limits();
+        let stride = limits.min_uniform_buffer_offset_alignment.max(16) as u64;
+        let size = (rects.len() as u64)
+            .checked_mul(u64::from(levels - 1) * stride)
+            .filter(|&n| n <= limits.max_buffer_size.min(u32::MAX as u64))
+            .ok_or("GPU mip parameter buffer exceeds adapter limits")?;
+        let mut cache = self.mips.lock().map_err(|_| "GPU mip cache poisoned")?;
+        let MipBuffers { params, bindings } = &mut *cache;
+        let params = reserve_buffer(
+            &self.device,
+            params,
+            bindings,
+            "efude-mip-params",
+            size,
+            wgpu::BufferUsages::UNIFORM,
+        );
+        if bindings.as_ref().is_some_and(|(old, _)| old != texture) {
+            *bindings = None;
+        }
+        let (_, groups) = bindings.get_or_insert_with(|| {
+            let views: Vec<_> = (0..levels)
+                .map(|level| {
+                    texture.create_view(&wgpu::TextureViewDescriptor {
+                        format: Some(wgpu::TextureFormat::Rgba8Unorm),
+                        base_mip_level: level,
+                        mip_level_count: Some(1),
+                        ..Default::default()
+                    })
+                })
+                .collect();
+            let groups = views
+                .windows(2)
+                .map(|pair| {
+                    self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("efude-mip-bind-group"),
+                        layout: &self.mip_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: wgpu::BindingResource::TextureView(&pair[0]),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::TextureView(&pair[1]),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: uniform_binding(params, 16),
+                            },
+                        ],
+                    })
+                })
+                .collect();
+            (texture.clone(), groups)
+        });
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("efude-mip-encoder"),
             });
-        let view = |level: u32| {
-            texture.create_view(&wgpu::TextureViewDescriptor {
-                format: Some(wgpu::TextureFormat::Rgba8Unorm),
-                base_mip_level: level,
-                mip_level_count: Some(1),
-                ..Default::default()
-            })
-        };
-        let mut keep_alive = Vec::new();
-        for level in 1..levels {
-            let (source, target) = (view(level - 1), view(level));
-            let mut groups = Vec::new();
+        // Queue writes all run before the passes. Each dispatch needs its own
+        // aligned record, including rectangles at different mip levels.
+        let mut upload = staging(&self.queue, params, size)?;
+        let mut offset = 0usize;
+        for (index, group) in groups.iter().enumerate() {
+            let level = index + 1;
+            // One pass per level: the next level reads what this one wrote.
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("efude-mip-pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.mip_pipeline);
             for rect in rects {
                 let x0 = rect[0] >> level;
                 let y0 = rect[1] >> level;
@@ -393,53 +541,16 @@ impl GpuDabPipeline {
                 if x1 <= x0 || y1 <= y0 {
                     continue;
                 }
-                let mut params = Vec::with_capacity(16);
-                for value in [x0, y0, x1 - x0, y1 - y0] {
-                    params.extend_from_slice(&value.to_le_bytes());
-                }
-                let buffer = self
-                    .device
-                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("efude-mip-params"),
-                        contents: &params,
-                        usage: wgpu::BufferUsages::UNIFORM,
-                    });
-                let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("efude-mip-bind-group"),
-                    layout: &self.mip_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: wgpu::BindingResource::TextureView(&source),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::TextureView(&target),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: buffer.as_entire_binding(),
-                        },
-                    ],
-                });
-                groups.push((group, x1 - x0, y1 - y0));
-                keep_alive.push(buffer);
-            }
-            // One pass per level: the next level reads what this one wrote.
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("efude-mip-pass"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.mip_pipeline);
-            for (group, w, h) in &groups {
-                pass.set_bind_group(0, group, &[]);
+                let (w, h) = (x1 - x0, y1 - y0);
+                upload[offset..offset + 16]
+                    .copy_from_slice([x0, y0, w, h].map(u32::to_le_bytes).as_flattened());
+                pass.set_bind_group(0, group, &[offset as u32]);
                 pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+                offset += stride as usize;
             }
         }
+        drop(upload);
         self.queue.submit(Some(encoder.finish()));
-        if let Some(error) = pollster::block_on(self.device.pop_error_scope()) {
-            return Err(error.to_string());
-        }
         Ok(())
     }
 
@@ -447,7 +558,7 @@ impl GpuDabPipeline {
     /// cropped to tile storage and carry inherited mask coverage from the caller.
     pub fn composite_tile_into(
         &self,
-        layers: &[GpuCompositeLayer],
+        layers: &[GpuCompositeLayer<'_>],
         width: u32,
         height: u32,
         output_view: &wgpu::TextureView,
@@ -456,7 +567,7 @@ impl GpuDabPipeline {
     ) -> Result<(), String> {
         self.composite_tiles_into(
             &[GpuCompositeTileInput {
-                layers: layers.to_vec(),
+                layers: Cow::Borrowed(layers),
                 width,
                 height,
                 origin,
@@ -466,141 +577,181 @@ impl GpuDabPipeline {
         )
     }
 
-    /// Composite multiple changed tiles in one queue submission.
+    /// Composite changed tiles in one submission when the batch fits the device.
     pub fn composite_tiles_into(
         &self,
-        tiles: &[GpuCompositeTileInput],
+        tiles: &[GpuCompositeTileInput<'_>],
         output_view: &wgpu::TextureView,
     ) -> Result<(), String> {
-        use wgpu::util::DeviceExt;
-        const SIZE: u32 = 256;
-        const PIXELS: usize = (SIZE * SIZE) as usize;
-        const TILE_BYTES: u64 = (SIZE * SIZE * 4) as u64;
         if tiles.is_empty() {
             return Ok(());
         }
+        let mut largest_stack = 1;
         for tile in tiles {
-            if tile.width == 0
-                || tile.height == 0
-                || tile.width > SIZE
-                || tile.height > SIZE
+            if !(1..=256).contains(&tile.width)
+                || !(1..=256).contains(&tile.height)
                 || tile.layers.len() > 200
             {
                 return Err("invalid GPU composite tile dimensions or layer count".into());
             }
+            largest_stack = largest_stack.max(tile.layers.len());
             if tile.layers.iter().any(|layer| {
-                layer.pixels.len() != PIXELS * 4
-                    || layer.coverage.len() != PIXELS
-                    || !layer.opacity.is_finite()
+                layer.pixels.len() != TILE_PIXELS * 4
                     || !(0.0..=1.0).contains(&layer.opacity)
                     || layer.blend_mode > 13
-                    || layer
-                        .coverage
-                        .iter()
-                        .any(|coverage| !coverage.is_finite() || !(0.0..=1.0).contains(coverage))
+                    || layer.coverage.as_ref().is_some_and(|mask| {
+                        mask.len() != TILE_PIXELS || mask.iter().any(|v| !(0.0..=1.0).contains(v))
+                    })
             }) {
                 return Err("invalid GPU composite layer data".into());
             }
         }
         let limits = self.device.limits();
-        self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("efude-composite-encoder"),
-            });
-        let mut bind_groups = Vec::with_capacity(tiles.len());
-        let mut _keep_alive = Vec::with_capacity(tiles.len() * 4);
-        for tile in tiles {
-            let input_layer_count = tile.layers.len().max(1) as u64;
-            let layer_bytes = input_layer_count
-                .checked_mul(TILE_BYTES)
-                .ok_or("GPU composite input size overflow")?;
-            let coverage_bytes = input_layer_count
-                .checked_mul(PIXELS as u64 * 4)
-                .ok_or("GPU composite coverage size overflow")?;
-            if layer_bytes > limits.max_storage_buffer_binding_size as u64
-                || coverage_bytes > limits.max_storage_buffer_binding_size as u64
+        let stride = limits.min_uniform_buffer_offset_alignment.max(32) as usize;
+        let storage = limits
+            .max_buffer_size
+            .min(limits.max_storage_buffer_binding_size as u64);
+        let max_records = limits.max_buffer_size.min(u64::from(u32::MAX)) as usize / stride;
+        let max_tiles = ((storage / PLANE_BYTES) as usize / largest_stack).min(max_records);
+        if max_tiles == 0 {
+            return Err("GPU composite layer stack exceeds adapter limits".into());
+        }
+        let mut cache = self
+            .composite
+            .lock()
+            .map_err(|_| "GPU composite cache poisoned")?;
+        for batch in tiles.chunks(max_tiles) {
+            self.composite_batch(batch, output_view, stride, &mut cache)?;
+        }
+        Ok(())
+    }
+
+    fn composite_batch(
+        &self,
+        tiles: &[GpuCompositeTileInput<'_>],
+        output_view: &wgpu::TextureView,
+        stride: usize,
+        cache: &mut CompositeBuffers,
+    ) -> Result<(), String> {
+        let CompositeBuffers {
+            pixels,
+            coverage,
+            metadata,
+            params,
+            binding,
+        } = cache;
+        let param_bytes = (tiles.len() * stride) as u64;
+        let params = reserve_buffer(
+            &self.device,
+            params,
+            binding,
+            "efude-composite-params",
+            param_bytes,
+            wgpu::BufferUsages::UNIFORM,
+        );
+        let mut layer_count = 0u32;
+        let mut mask_count = 0u32;
+        {
+            let mut upload = staging(&self.queue, params, param_bytes)?;
+            for (record, tile) in upload.chunks_exact_mut(stride).zip(tiles) {
+                // CompositeParams is still 32 bytes. Explicit ranges keep stale
+                // layers out of shorter batches and permit truly empty tiles.
+                let words = [
+                    tile.origin[0],
+                    tile.origin[1],
+                    tile.width,
+                    tile.height,
+                    tile.checker,
+                    layer_count,
+                    tile.layers.len() as u32,
+                    mask_count,
+                ];
+                record[..32].copy_from_slice(words.map(u32::to_le_bytes).as_flattened());
+                layer_count += tile.layers.len() as u32;
+                mask_count += tile
+                    .layers
+                    .iter()
+                    .filter(|layer| layer.coverage.is_some())
+                    .count() as u32;
+            }
+        }
+
+        // Runtime-sized storage arrays need one element bound even when unused.
+        // Masks occupy a dense prefix in layer order, independent of pixel slots.
+        let pixel_bytes = u64::from(layer_count) * PLANE_BYTES;
+        let mask_bytes = u64::from(mask_count) * PLANE_BYTES;
+        let info_bytes = u64::from(layer_count) * 16;
+        let pixels = reserve_buffer(
+            &self.device,
+            pixels,
+            binding,
+            "efude-composite-layer-pixels",
+            pixel_bytes.max(4),
+            wgpu::BufferUsages::STORAGE,
+        );
+        let coverage = reserve_buffer(
+            &self.device,
+            coverage,
+            binding,
+            "efude-composite-layer-coverage",
+            mask_bytes.max(4),
+            wgpu::BufferUsages::STORAGE,
+        );
+        let metadata = reserve_buffer(
+            &self.device,
+            metadata,
+            binding,
+            "efude-composite-layer-metadata",
+            info_bytes.max(16),
+            wgpu::BufferUsages::STORAGE,
+        );
+        let layers = || tiles.iter().flat_map(|tile| tile.layers.iter());
+        if layer_count != 0 {
+            let mut data = staging(&self.queue, pixels, pixel_bytes)?;
+            let mut info = staging(&self.queue, metadata, info_bytes)?;
+            for ((dst, record), layer) in data
+                .chunks_exact_mut(TILE_PIXELS * 4)
+                .zip(info.chunks_exact_mut(16))
+                .zip(layers())
             {
-                let _ = pollster::block_on(self.device.pop_error_scope());
-                return Err("GPU composite layer stack exceeds adapter limits".into());
+                dst.copy_from_slice(&layer.pixels);
+                record.copy_from_slice(layer.metadata().as_flattened());
             }
-            let mut pixel_bytes = Vec::with_capacity(layer_bytes as usize);
-            let mut coverage_bytes_data = Vec::with_capacity(coverage_bytes as usize);
-            let mut metadata = Vec::with_capacity(tile.layers.len().max(1) * 16);
-            if tile.layers.is_empty() {
-                pixel_bytes.resize(TILE_BYTES as usize, 0);
-                coverage_bytes_data.resize(coverage_bytes as usize, 0);
-                metadata.extend_from_slice(&0.0f32.to_le_bytes());
-                metadata.extend_from_slice(&0u32.to_le_bytes());
-                metadata.extend_from_slice(&0u32.to_le_bytes());
-                metadata.extend_from_slice(&0u32.to_le_bytes());
-            }
-            for layer in &tile.layers {
-                pixel_bytes.extend_from_slice(&layer.pixels);
-                for coverage in &layer.coverage {
-                    coverage_bytes_data.extend_from_slice(&coverage.to_le_bytes());
+        }
+        if mask_count != 0 {
+            let mut data = staging(&self.queue, coverage, mask_bytes)?;
+            let masks = layers().filter_map(|layer| layer.coverage.as_deref());
+            for (plane, mask) in data.chunks_exact_mut(TILE_PIXELS * 4).zip(masks) {
+                // Write little-endian words straight into staging, with no
+                // intermediate byte vector.
+                for (dst, value) in plane.as_chunks_mut::<4>().0.iter_mut().zip(mask) {
+                    *dst = value.to_le_bytes();
                 }
-                metadata.extend_from_slice(&layer.opacity.to_le_bytes());
-                metadata.extend_from_slice(&layer.blend_mode.to_le_bytes());
-                let flags = u32::from(layer.clipping)
-                    | (u32::from(layer.linear_blend) << 1)
-                    | (u32::from(layer.background) << 2)
-                    | (u32::from(layer.layer_color.is_some()) << 3);
-                metadata.extend_from_slice(&flags.to_le_bytes());
-                let [r, g, b] = layer.layer_color.unwrap_or_default();
-                metadata.extend_from_slice(&[r, g, b, 0]);
             }
-            let pixel_buffer = self
-                .device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("efude-composite-layer-pixels"),
-                    contents: &pixel_bytes,
-                    usage: wgpu::BufferUsages::STORAGE,
-                });
-            let coverage_buffer =
-                self.device
-                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("efude-composite-layer-coverage"),
-                        contents: &coverage_bytes_data,
-                        usage: wgpu::BufferUsages::STORAGE,
-                    });
-            let metadata_buffer =
-                self.device
-                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("efude-composite-layer-metadata"),
-                        contents: &metadata,
-                        usage: wgpu::BufferUsages::STORAGE,
-                    });
-            let mut params = Vec::with_capacity(16);
-            params.extend_from_slice(&tile.origin[0].to_le_bytes());
-            params.extend_from_slice(&tile.origin[1].to_le_bytes());
-            params.extend_from_slice(&tile.width.to_le_bytes());
-            params.extend_from_slice(&tile.height.to_le_bytes());
-            params.extend_from_slice(&tile.checker.to_le_bytes());
-            params.extend_from_slice(&[0; 12]);
-            let params_buffer = self
-                .device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("efude-composite-params"),
-                    contents: &params,
-                    usage: wgpu::BufferUsages::UNIFORM,
-                });
-            let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        }
+
+        if binding
+            .as_ref()
+            .is_some_and(|(view, _)| view != output_view)
+        {
+            *binding = None;
+        }
+        let (_, group) = binding.get_or_insert_with(|| {
+            let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("efude-composite-bind-group"),
                 layout: &self.composite_layout,
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
-                        resource: pixel_buffer.as_entire_binding(),
+                        resource: pixels.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
-                        resource: coverage_buffer.as_entire_binding(),
+                        resource: coverage.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,
-                        resource: metadata_buffer.as_entire_binding(),
+                        resource: metadata.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 3,
@@ -608,33 +759,29 @@ impl GpuDabPipeline {
                     },
                     wgpu::BindGroupEntry {
                         binding: 4,
-                        resource: params_buffer.as_entire_binding(),
+                        resource: uniform_binding(params, 32),
                     },
                 ],
             });
-            _keep_alive.extend([
-                pixel_buffer,
-                coverage_buffer,
-                metadata_buffer,
-                params_buffer,
-            ]);
-            bind_groups.push(bind_group);
-        }
+            (output_view.clone(), group)
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("efude-composite-encoder"),
+            });
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("efude-composite-pass"),
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.composite_pipeline);
-            for (bind_group, tile) in bind_groups.iter().zip(tiles) {
-                pass.set_bind_group(0, bind_group, &[]);
+            for (i, tile) in tiles.iter().enumerate() {
+                pass.set_bind_group(0, &*group, &[(i * stride) as u32]);
                 pass.dispatch_workgroups(tile.width.div_ceil(8), tile.height.div_ceil(8), 1);
             }
         }
         self.queue.submit(Some(encoder.finish()));
-        if let Some(error) = pollster::block_on(self.device.pop_error_scope()) {
-            return Err(error.to_string());
-        }
         Ok(())
     }
 }
@@ -645,26 +792,246 @@ pub const PRESENT_MODE_PREFERENCE: &str = "Mailbox";
 mod mip_tests {
     use super::*;
 
-    fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
-        let instance = wgpu::Instance::default();
-        let adapter =
-            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))?;
-        eprintln!(
-            "Composite adapter: {} ({:?})",
-            adapter.get_info().name,
-            adapter.get_info().backend
-        );
-        pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor {
-                label: None,
-                required_features: wgpu::Features::empty(),
-                required_limits:
-                    wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
-                memory_hints: Default::default(),
+    use std::sync::{MutexGuard, OnceLock};
+
+    // Reuse one adapter and serialize validation scopes and readback, as in
+    // the UI's display parity tests. Each test creates its own pipeline/cache.
+    fn device() -> Option<MutexGuard<'static, (wgpu::Device, wgpu::Queue)>> {
+        static GPU: OnceLock<Option<Mutex<(wgpu::Device, wgpu::Queue)>>> = OnceLock::new();
+        let gpu = GPU.get_or_init(|| {
+            let instance = wgpu::Instance::default();
+            let Some(adapter) = pollster::block_on(
+                instance.request_adapter(&wgpu::RequestAdapterOptions::default()),
+            ) else {
+                eprintln!("no GPU adapter; skipping composite comparison");
+                return None;
+            };
+            eprintln!(
+                "Composite adapter: {} ({:?})",
+                adapter.get_info().name,
+                adapter.get_info().backend
+            );
+            let pair = pollster::block_on(adapter.request_device(
+                &wgpu::DeviceDescriptor {
+                    required_limits:
+                        wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+                    ..Default::default()
+                },
+                None,
+            ))
+            .unwrap();
+            Some(Mutex::new(pair))
+        });
+        Some(
+            gpu.as_ref()?
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()),
+        )
+    }
+
+    fn texture(device: &wgpu::Device, width: u32, height: u32, levels: u32) -> wgpu::Texture {
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
             },
-            None,
-        ))
-        .ok()
+            mip_level_count: levels,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::STORAGE_BINDING
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        })
+    }
+
+    fn read_pixels(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        texture: &wgpu::Texture,
+        level: u32,
+    ) -> Vec<u8> {
+        let width = (texture.width() >> level).max(1);
+        let height = (texture.height() >> level).max(1);
+        let stride = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: u64::from(stride) * u64::from(height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level: level,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(stride),
+                    rows_per_image: None,
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(Some(encoder.finish()));
+        buffer
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, |result| result.unwrap());
+        device.poll(wgpu::Maintain::Wait);
+        let data = buffer.slice(..).get_mapped_range();
+        data.chunks_exact(stride as usize)
+            .flat_map(|row| &row[..(width * 4) as usize])
+            .copied()
+            .collect()
+    }
+
+    fn solid(rgba: [u8; 4], mask: Option<f32>) -> GpuCompositeLayer<'static> {
+        GpuCompositeLayer {
+            pixels: rgba.repeat(TILE_PIXELS).into(),
+            coverage: mask.map(|v| vec![v; TILE_PIXELS]),
+            opacity: 1.0,
+            blend_mode: 0,
+            linear_blend: false,
+            clipping: false,
+            background: false,
+            layer_color: None,
+        }
+    }
+
+    #[test]
+    fn compact_masks_and_empty_tiles_use_only_their_own_layers() {
+        let Some(gpu) = device() else {
+            return;
+        };
+        let (device, queue) = &*gpu;
+        let pipeline = GpuDabPipeline::new(device, queue).unwrap();
+        let snapshot = || pipeline.composite.lock().unwrap().clone();
+        let target = texture(device, 4, 1, 1);
+        let view = target.create_view(&Default::default());
+        let red = [255, 0, 0, 255];
+        let blue = [0, 0, 255, 255];
+        let green = [0, 255, 0, 255];
+        let plain = [solid(red, None)];
+        pipeline
+            .composite_tile_into(&plain, 4, 1, &view, [0, 0], 0)
+            .unwrap();
+        let small = snapshot();
+        assert_eq!(small.coverage.as_ref().unwrap().size(), 4);
+        assert_eq!(read_pixels(device, queue, &target, 0), red.repeat(4));
+
+        let tile = |x, layers: Vec<GpuCompositeLayer<'static>>| GpuCompositeTileInput {
+            layers: layers.into(),
+            width: 1,
+            height: 1,
+            origin: [x, 0],
+            checker: 1,
+        };
+        // The zero-coverage layer must consume its mask before the shader
+        // skips it. Unmasked layers and empty tiles must consume none.
+        let tiles = [
+            tile(
+                0,
+                vec![
+                    solid(blue, None),
+                    solid(red, Some(0.0)),
+                    solid(green, Some(0.5)),
+                ],
+            ),
+            tile(1, vec![solid(red, Some(1.0))]),
+            tile(2, vec![solid(red, None)]),
+            tile(3, vec![]),
+        ];
+        pipeline.composite_tiles_into(&tiles, &view).unwrap();
+        let large = snapshot();
+        assert_ne!(small.pixels, large.pixels);
+        assert_ne!(small.binding, large.binding);
+        assert_eq!(large.coverage.as_ref().unwrap().size(), 3 * PLANE_BYTES);
+        assert_eq!(
+            read_pixels(device, queue, &target, 0),
+            [[0, 128, 128, 255], red, red, [214, 214, 214, 255]].concat()
+        );
+
+        pipeline
+            .composite_tile_into(&plain, 1, 1, &view, [0, 0], 0)
+            .unwrap();
+        pipeline
+            .composite_tile_into(&[], 1, 1, &view, [1, 0], 0)
+            .unwrap();
+        assert_eq!(snapshot(), large);
+        assert_eq!(
+            read_pixels(device, queue, &target, 0),
+            [red, [255; 4], red, [214, 214, 214, 255]].concat()
+        );
+
+        let other = texture(device, 1, 1, 1);
+        let other_view = other.create_view(&Default::default());
+        pipeline
+            .composite_tile_into(&plain, 1, 1, &other_view, [0, 0], 0)
+            .unwrap();
+        assert_eq!(read_pixels(device, queue, &other, 0), red);
+        assert_eq!(snapshot().pixels, large.pixels);
+        assert_ne!(snapshot().binding, large.binding);
+        let mut invalid = solid(red, Some(1.0));
+        invalid.coverage.as_mut().unwrap()[0] = f32::NAN;
+        assert!(
+            pipeline
+                .composite_tile_into(&[invalid], 1, 1, &view, [0, 0], 0)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn mip_rectangles_keep_distinct_uniforms_and_rebind_on_resize() {
+        let Some(gpu) = device() else {
+            return;
+        };
+        let (device, queue) = &*gpu;
+        let pipeline = GpuDabPipeline::new(device, queue).unwrap();
+        let snapshot = || pipeline.mips.lock().unwrap().clone();
+        let target = texture(device, 16, 4, 3);
+        let red = [255, 0, 0, 255];
+        queue.write_texture(
+            target.as_image_copy(),
+            &red.repeat(16 * 4),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(64),
+                rows_per_image: None,
+            },
+            target.size(),
+        );
+        pipeline.update_mips(&target, &[[0, 0, 4, 4]]).unwrap();
+        let small = snapshot();
+        pipeline
+            .update_mips(&target, &[[4, 0, 8, 4], [12, 0, 16, 4]])
+            .unwrap();
+        let large = snapshot();
+        assert_ne!(small.params, large.params);
+        assert_ne!(small.bindings, large.bindings);
+        assert_eq!(
+            read_pixels(device, queue, &target, 2),
+            [red, red, [0; 4], red].concat()
+        );
+        pipeline.update_mips(&target, &[[8, 0, 12, 4]]).unwrap();
+        assert_eq!(snapshot(), large);
+        assert_eq!(read_pixels(device, queue, &target, 2), red.repeat(4));
+        let other = texture(device, 4, 4, 2);
+        pipeline.update_mips(&other, &[[0, 0, 4, 4]]).unwrap();
+        assert_eq!(snapshot().params, large.params);
+        assert_ne!(snapshot().bindings, large.bindings);
     }
 
     /// The GPU display composites exactly like the CPU compositor.
@@ -679,9 +1046,10 @@ mod mip_tests {
 
     fn compare_composites(tinted: bool) {
         use efude_canvas::{BlendMode, Document, Layer, composite_display};
-        let Some((device, queue)) = device() else {
+        let Some(gpu) = device() else {
             return;
         };
+        let (device, queue) = &*gpu;
         let modes = [
             BlendMode::Normal,
             BlendMode::Multiply,
@@ -729,8 +1097,8 @@ mod mip_tests {
                     }
                 }
                 GpuCompositeLayer {
-                    pixels,
-                    coverage: vec![1.0; 256 * 256],
+                    pixels: pixels.into(),
+                    coverage: None,
                     opacity: layer.opacity,
                     blend_mode: layer.blend as u32,
                     linear_blend: false,
@@ -740,63 +1108,19 @@ mod mip_tests {
                 }
             })
             .collect();
-        let pipeline = GpuDabPipeline::new(&device, &queue).unwrap();
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: None,
-            size: wgpu::Extent3d {
-                width: size,
-                height: size,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
+        let pipeline = GpuDabPipeline::new(device, queue).unwrap();
+        let texture = texture(device, size, size, 1);
         let view = texture.create_view(&Default::default());
         pipeline
             .composite_tile_into(&layers, size, size, &view, [0, 0], 8)
             .unwrap();
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size: (256 * size) as u64,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        let mut encoder = device.create_command_encoder(&Default::default());
-        encoder.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture: &texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyBufferInfo {
-                buffer: &buffer,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(256),
-                    rows_per_image: None,
-                },
-            },
-            wgpu::Extent3d {
-                width: size,
-                height: size,
-                depth_or_array_layers: 1,
-            },
-        );
-        queue.submit(Some(encoder.finish()));
-        buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-        device.poll(wgpu::Maintain::Wait);
-        let gpu = buffer.slice(..).get_mapped_range();
+        let gpu = read_pixels(device, queue, &texture, 0);
         let mut worst = 0;
         for y in 0..size as usize {
             for x in 0..size as usize {
                 for c in 0..3 {
                     let a = cpu[(y * size as usize + x) * 4 + c] as i32;
-                    let b = gpu[y * 256 + x * 4 + c] as i32;
+                    let b = gpu[(y * size as usize + x) * 4 + c] as i32;
                     worst = worst.max((a - b).abs());
                 }
             }
@@ -808,43 +1132,12 @@ mod mip_tests {
 
     #[test]
     fn mips_average_in_linear_light() {
-        let instance = wgpu::Instance::default();
-        let Some(adapter) =
-            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
-        else {
-            eprintln!("no GPU adapter; skipping");
+        let Some(gpu) = device() else {
             return;
         };
-        let Ok((device, queue)) = pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor {
-                label: None,
-                required_features: wgpu::Features::empty(),
-                required_limits:
-                    wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
-                memory_hints: Default::default(),
-            },
-            None,
-        )) else {
-            return;
-        };
-        let pipeline = GpuDabPipeline::new(&device, &queue).unwrap();
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: None,
-            size: wgpu::Extent3d {
-                width: 64,
-                height: 64,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 3,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::STORAGE_BINDING
-                | wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_DST
-                | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
+        let (device, queue) = &*gpu;
+        let pipeline = GpuDabPipeline::new(device, queue).unwrap();
+        let texture = texture(device, 64, 64, 3);
         // Black and white columns.
         let mut pixels = Vec::new();
         for _ in 0..64 {
@@ -873,42 +1166,11 @@ mod mip_tests {
             },
         );
         pipeline.update_mips(&texture, &[[0, 0, 64, 64]]).unwrap();
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size: 256 * 16,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        let mut encoder = device.create_command_encoder(&Default::default());
-        encoder.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture: &texture,
-                mip_level: 2,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyBufferInfo {
-                buffer: &buffer,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(256),
-                    rows_per_image: None,
-                },
-            },
-            wgpu::Extent3d {
-                width: 16,
-                height: 16,
-                depth_or_array_layers: 1,
-            },
-        );
-        queue.submit(Some(encoder.finish()));
-        buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-        device.poll(wgpu::Maintain::Wait);
-        let data = buffer.slice(..).get_mapped_range();
+        let data = read_pixels(device, queue, &texture, 2);
         // Half the light: sRGB ≈ 188, the same everywhere.
         for y in 0..16 {
             for x in 0..16 {
-                let v = data[y * 256 + x * 4];
+                let v = data[(y * 16 + x) * 4];
                 assert!((186..=189).contains(&v), "{x},{y}: {v}");
             }
         }
