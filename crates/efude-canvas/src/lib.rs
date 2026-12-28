@@ -224,24 +224,54 @@ impl TilePixels {
         self.tiles.retain(|_, tile| tile.iter().any(|&b| b != 0));
     }
     pub fn from_dense(width: u32, height: u32, dense: &[u8]) -> Self {
-        let mut p = Self::new(width, height);
-        for y in 0..height {
-            for x in 0..width {
-                let i = ((y * width + x) * 4) as usize;
-                if dense.get(i + 3).copied().unwrap_or(0) != 0 {
-                    p.set_pixel(x, y, [dense[i], dense[i + 1], dense[i + 2], dense[i + 3]]);
+        let mut pixels = Self::new(width, height);
+        for ty in 0..height.div_ceil(TILE_SIZE) {
+            let y = ty * TILE_SIZE;
+            for tx in 0..width.div_ceil(TILE_SIZE) {
+                let x = tx * TILE_SIZE;
+                let row_bytes = (width - x).min(TILE_SIZE) as usize * 4;
+                let mut tile = None;
+                for dy in 0..(height - y).min(TILE_SIZE) {
+                    let start = ((y + dy) as usize * width as usize + x as usize) * 4;
+                    let Some(row) = dense.get(start..) else {
+                        break;
+                    };
+                    // A short input supplies only its complete RGBA pixels.
+                    let row = &row[..row_bytes.min(row.len()) / 4 * 4];
+                    if row.chunks_exact(4).all(|p| p[3] == 0) {
+                        continue;
+                    }
+                    let data = tile.get_or_insert_with(|| vec![0; TILE_BYTES]);
+                    let offset = dy as usize * TILE_SIZE as usize * 4;
+                    let dst = &mut data[offset..offset + row.len()];
+                    dst.copy_from_slice(row);
+                    // Import has always discarded RGB hidden under zero alpha.
+                    for px in dst.chunks_exact_mut(4) {
+                        if px[3] == 0 {
+                            px.fill(0);
+                        }
+                    }
+                }
+                if let Some(data) = tile {
+                    pixels.tiles.insert((tx, ty), Arc::new(data));
                 }
             }
         }
-        p
+        pixels
     }
     pub fn to_dense(&self) -> Vec<u8> {
         let mut out = vec![0; self.len()];
-        for y in 0..self.height {
-            for x in 0..self.width {
-                let px = self.pixel(x, y);
-                let i = ((y * self.width + x) * 4) as usize;
-                out[i..i + 4].copy_from_slice(&px);
+        for (&(tx, ty), tile) in &self.tiles {
+            let (cols, rows) = tile_extent(self.width, self.height, (tx, ty));
+            if cols == 0 || rows == 0 {
+                continue;
+            }
+            let x = tx * TILE_SIZE;
+            let y = ty * TILE_SIZE;
+            for (dy, row) in tile.chunks(TILE_SIZE as usize * 4).take(rows).enumerate() {
+                let start = ((y as usize + dy) * self.width as usize + x as usize) * 4;
+                let bytes = cols.min(row.len() / 4) * 4;
+                out[start..start + bytes].copy_from_slice(&row[..bytes]);
             }
         }
         out
@@ -923,12 +953,25 @@ impl Document {
 /// pixels or 1 for the mask, tile x, tile y) to the tile (none if empty).
 type SavedTiles = HashMap<(u64, u8, u32, u32), Option<Arc<Vec<u8>>>>;
 
+// Only the payload goes to disk. An inverse snapshot may contain different
+// tiles, so charge it once on insertion, never on removal or spill retries.
+struct StoredHistoryEntry {
+    entry: HistoryEntry,
+    size_bytes: usize,
+}
+impl StoredHistoryEntry {
+    fn new(entry: HistoryEntry) -> Self {
+        let size_bytes = History::entry_size(&entry);
+        Self { entry, size_bytes }
+    }
+}
+
 pub struct History {
     undo_names: Vec<String>,
     redo_names: Vec<String>,
     next_label: Option<String>,
-    undo: Vec<HistoryEntry>,
-    redo: Vec<HistoryEntry>,
+    undo: Vec<StoredHistoryEntry>,
+    redo: Vec<StoredHistoryEntry>,
     current: SavedTiles,
     changed_tiles: std::collections::HashSet<(u32, u32)>,
     full_redraw_pending: bool,
@@ -944,6 +987,7 @@ pub struct History {
     redo_states: Vec<u64>,
     document_id: u64,
     content_revision: u64,
+    selection_revision: u64,
     selection_update: Option<(bool, Vec<u8>)>,
     // Source id, destination id, and whether to edit the destination's mask.
     layer_focus_update: Option<(u64, u64, bool)>,
@@ -975,6 +1019,7 @@ impl Default for History {
             redo_states: Vec::new(),
             document_id,
             content_revision: 0,
+            selection_revision: 0,
             selection_update: None,
             layer_focus_update: None,
             error: None,
@@ -1555,6 +1600,7 @@ impl History {
         after: Vec<u8>,
     ) {
         if before_active != after_active || before != after {
+            self.selection_revision = self.selection_revision.wrapping_add(1);
             self.push_entry(HistoryEntry::Selection {
                 before_active,
                 before,
@@ -1590,38 +1636,84 @@ impl History {
         let before = std::mem::replace(&mut layer.mask, mask);
         self.push_entry(HistoryEntry::Mask { id, before, after });
     }
+    // Count logical payload bytes, including shared tiles, without walking
+    // pixel data. The estimate is independent of the spill encoding.
     fn entry_size(entry: &HistoryEntry) -> usize {
-        match entry {
-            HistoryEntry::Tiles(snapshots) => snapshots.iter().fold(16usize, |size, snapshot| {
-                size.saturating_add(64)
-                    .saturating_add(snapshot.4.as_ref().map_or(0, |tile| tile.len()))
-            }),
-            HistoryEntry::Batch(entries) => entries.iter().fold(16usize, |size, entry| {
+        use std::mem::size_of_val;
+
+        fn plane(pixels: &TilePixels) -> usize {
+            pixels.tiles.len().saturating_mul(
+                TILE_BYTES + size_of::<((u32, u32), Arc<Vec<u8>>)>() + size_of::<Vec<u8>>(),
+            )
+        }
+        fn strokes_size(strokes: &[VectorStroke]) -> usize {
+            strokes.iter().fold(size_of_val(strokes), |size, stroke| {
+                size.saturating_add(size_of_val(stroke.points.as_slice()))
+                    .saturating_add(size_of_val(stroke.anchors.as_slice()))
+            })
+        }
+        fn layer_payload(layer: &Layer) -> usize {
+            layer
+                .name
+                .len()
+                .saturating_add(plane(&layer.pixels))
+                .saturating_add(layer.mask.as_ref().map_or(0, plane))
+                .saturating_add(layer.vector.as_deref().map_or(0, strokes_size))
+        }
+        let guide_bytes = |guide: &Option<GuideImage>| guide.as_ref().map_or(0, |g| g.rgba.len());
+        let payload = match entry {
+            HistoryEntry::Batch(entries) => entries.iter().fold(0usize, |size, entry| {
                 size.saturating_add(Self::entry_size(entry))
             }),
-            HistoryEntry::Order { before, after } => 32usize
-                .saturating_add(before.len().saturating_mul(8))
-                .saturating_add(after.len().saturating_mul(8)),
-            HistoryEntry::Move { .. } | HistoryEntry::LayerFocus { .. } => 32,
-            HistoryEntry::Properties { .. } => 256,
-            HistoryEntry::Selection { before, after, .. } => 2usize
-                .saturating_add(before.len())
-                .saturating_add(after.len()),
-            HistoryEntry::Guide(guide) => {
-                128usize.saturating_add(guide.as_ref().map_or(0, |image| image.rgba.len()))
+            HistoryEntry::Tiles(snapshots) => {
+                snapshots
+                    .iter()
+                    .fold(size_of_val(snapshots.as_slice()), |size, snapshot| {
+                        size.saturating_add(snapshot.4.as_ref().map_or(0, |tile| tile.len()))
+                    })
             }
-            _ => postcard::to_allocvec(entry)
-                .map(|serialized| serialized.len())
-                .unwrap_or(usize::MAX),
-        }
+            HistoryEntry::Insert { layer, .. } | HistoryEntry::Delete { layer, .. } => {
+                layer_payload(layer)
+            }
+            HistoryEntry::DocumentState { layers, guide, .. } => layers.iter().fold(
+                size_of_val(layers.as_slice()).saturating_add(guide_bytes(guide)),
+                |size, layer| size.saturating_add(layer_payload(layer)),
+            ),
+            HistoryEntry::Mask { before, after, .. } => before
+                .as_ref()
+                .map_or(0, plane)
+                .saturating_add(after.as_ref().map_or(0, plane)),
+            HistoryEntry::Vector { before, after, .. } => before
+                .as_deref()
+                .map_or(0, strokes_size)
+                .saturating_add(after.as_deref().map_or(0, strokes_size)),
+            HistoryEntry::Order { before, after } => {
+                size_of_val(before.as_slice()).saturating_add(size_of_val(after.as_slice()))
+            }
+            HistoryEntry::Move { .. } | HistoryEntry::LayerFocus { .. } => 0,
+            HistoryEntry::Properties { before, after, .. } => {
+                before.name.len().saturating_add(after.name.len())
+            }
+            HistoryEntry::Selection { before, after, .. } => {
+                before.len().saturating_add(after.len())
+            }
+            HistoryEntry::Guide(guide) => guide_bytes(guide),
+            HistoryEntry::Metadata { key, before, after } => key
+                .len()
+                .saturating_add(before.as_ref().map_or(0, String::len))
+                .saturating_add(after.as_ref().map_or(0, String::len)),
+        };
+        size_of::<HistoryEntry>().saturating_add(payload)
     }
-    fn spill_path(entry: &HistoryEntry) -> Option<std::path::PathBuf> {
+    fn spill_path(stored: &StoredHistoryEntry) -> Option<std::path::PathBuf> {
         let id = HISTORY_FILE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path =
             std::env::temp_dir().join(format!("efude-history-{}-{id}.bin", std::process::id()));
         let mut file = std::fs::File::create(&path).ok()?;
         use std::io::Write;
-        if file.write_all(HISTORY_MAGIC).is_err() || postcard::to_io(entry, &mut file).is_err() {
+        if file.write_all(HISTORY_MAGIC).is_err()
+            || postcard::to_io(&stored.entry, &mut file).is_err()
+        {
             let _ = std::fs::remove_file(&path);
             return None;
         }
@@ -1684,34 +1776,36 @@ impl History {
         }
     }
     fn store_undo_entry(&mut self, entry: HistoryEntry) {
-        self.undo_bytes = self.undo_bytes.saturating_add(Self::entry_size(&entry));
+        let entry = StoredHistoryEntry::new(entry);
+        self.undo_bytes = self.undo_bytes.saturating_add(entry.size_bytes);
         self.undo.push(entry);
         while self.undo_bytes > HISTORY_MEMORY_LIMIT && !self.undo.is_empty() {
             let oldest = self.undo.remove(0);
-            self.undo_bytes = self.undo_bytes.saturating_sub(Self::entry_size(&oldest));
+            self.undo_bytes = self.undo_bytes.saturating_sub(oldest.size_bytes);
             if let Some(path) = Self::spill_path(&oldest) {
                 self.undo_spills.push(path);
             } else {
                 self.error =
                     Some("Cannot store Undo history on disk; it has been kept in memory".into());
-                self.undo_bytes = self.undo_bytes.saturating_add(Self::entry_size(&oldest));
+                self.undo_bytes = self.undo_bytes.saturating_add(oldest.size_bytes);
                 self.undo.insert(0, oldest);
                 break;
             }
         }
     }
     fn push_redo_entry(&mut self, entry: HistoryEntry) {
-        self.redo_bytes = self.redo_bytes.saturating_add(Self::entry_size(&entry));
+        let entry = StoredHistoryEntry::new(entry);
+        self.redo_bytes = self.redo_bytes.saturating_add(entry.size_bytes);
         self.redo.push(entry);
         while self.redo_bytes > HISTORY_MEMORY_LIMIT && !self.redo.is_empty() {
             let oldest = self.redo.remove(0);
-            self.redo_bytes = self.redo_bytes.saturating_sub(Self::entry_size(&oldest));
+            self.redo_bytes = self.redo_bytes.saturating_sub(oldest.size_bytes);
             if let Some(path) = Self::spill_path(&oldest) {
                 self.redo_spills.push(path);
             } else {
                 self.error =
                     Some("Cannot store Redo history on disk; it has been kept in memory".into());
-                self.redo_bytes = self.redo_bytes.saturating_add(Self::entry_size(&oldest));
+                self.redo_bytes = self.redo_bytes.saturating_add(oldest.size_bytes);
                 self.redo.insert(0, oldest);
                 break;
             }
@@ -1731,8 +1825,8 @@ impl History {
     }
     fn pop_undo_entry(&mut self) -> Option<HistoryEntry> {
         if let Some(entry) = self.undo.pop() {
-            self.undo_bytes = self.undo_bytes.saturating_sub(Self::entry_size(&entry));
-            return Some(entry);
+            self.undo_bytes = self.undo_bytes.saturating_sub(entry.size_bytes);
+            return Some(entry.entry);
         }
         let path = self.undo_spills.last()?;
         match Self::load_spill(path) {
@@ -1749,8 +1843,8 @@ impl History {
     }
     fn pop_redo_entry(&mut self) -> Option<HistoryEntry> {
         if let Some(entry) = self.redo.pop() {
-            self.redo_bytes = self.redo_bytes.saturating_sub(Self::entry_size(&entry));
-            return Some(entry);
+            self.redo_bytes = self.redo_bytes.saturating_sub(entry.size_bytes);
+            return Some(entry.entry);
         }
         let path = self.redo_spills.last()?;
         match Self::load_spill(path) {
@@ -1971,6 +2065,10 @@ impl History {
     pub fn content_revision(&self) -> u64 {
         self.content_revision
     }
+    /// Selection edits (including undo/redo) do not dirty the artwork.
+    pub fn selection_revision(&self) -> u64 {
+        self.selection_revision
+    }
     /// Marks a previously captured state as saved. A later edit remains dirty.
     pub fn mark_saved(&mut self, state_token: u64) {
         self.saved_state = state_token;
@@ -2167,6 +2265,7 @@ impl History {
                 after_active,
                 after,
             } => {
+                self.selection_revision = self.selection_revision.wrapping_add(1);
                 self.selection_update = Some(if undo {
                     (before_active, before.clone())
                 } else {
@@ -3637,110 +3736,203 @@ pub fn mesh_warp_grid(
         map.apply(layer, selection, history);
     }
 }
+// Dilate each occupied tile and merge overlaps within each destination
+// tile. Distant strokes leave the gap between them out of both passes.
+fn filter_regions(pixels: &TilePixels, radius: u32) -> impl Iterator<Item = [u32; 4]> {
+    let mut regions = HashMap::<(u32, u32), [u32; 4]>::new();
+    for &(tx, ty) in pixels.tiles.keys() {
+        let x = tx.saturating_mul(TILE_SIZE);
+        let y = ty.saturating_mul(TILE_SIZE);
+        if x >= pixels.width || y >= pixels.height {
+            continue;
+        }
+        let x0 = x.saturating_sub(radius);
+        let y0 = y.saturating_sub(radius);
+        let x1 = (x + TILE_SIZE + radius).min(pixels.width);
+        let y1 = (y + TILE_SIZE + radius).min(pixels.height);
+        for row in y0 / TILE_SIZE..y1.div_ceil(TILE_SIZE) {
+            for col in x0 / TILE_SIZE..x1.div_ceil(TILE_SIZE) {
+                let left = col * TILE_SIZE;
+                let top = row * TILE_SIZE;
+                let bounds = regions.entry((col, row)).or_insert([x1, y1, x0, y0]);
+                bounds[0] = bounds[0].min(x0.max(left));
+                bounds[1] = bounds[1].min(y0.max(top));
+                bounds[2] = bounds[2].max(x1.min(left + TILE_SIZE));
+                bounds[3] = bounds[3].max(y1.min(top + TILE_SIZE));
+            }
+        }
+    }
+    regions.into_values()
+}
+
 pub fn gaussian_blur(layer: &mut Layer, width: u32, height: u32, radius: u32) {
-    if radius == 0 || width == 0 || height == 0 {
+    if radius == 0 || (width, height) != (layer.pixels.width, layer.pixels.height) {
         return;
     }
     let src = layer.pixels.clone();
-    let mut tmp = src.clone();
     let r = radius.min(32) as i32;
     let sigma = (r as f32 / 2.0).max(0.5);
     let weights: Vec<f32> = (-r..=r)
         .map(|offset| (-0.5 * (offset as f32 / sigma).powi(2)).exp())
         .collect();
     let weight_sum: f32 = weights.iter().sum();
-    for y in 0..height as i32 {
-        for x in 0..width as i32 {
-            let i = ((y as u32 * width + x as u32) * 4) as usize;
-            let mut sum = [0.0f32; 4];
-            for (index, k) in (-r..=r).enumerate() {
-                let xx = (x + k).clamp(0, width as i32 - 1) as u32;
-                let j = ((y as u32 * width + xx) * 4) as usize;
-                let alpha = src[j + 3] as f32 / 255.0;
-                let weight = weights[index];
-                for c in 0..3 {
-                    sum[c] += src[j + c] as f32 * alpha * weight;
+    // One row of input and one tile plus its vertical halo, reused across
+    // regions. Clamp samples at document edges, never at tile boundaries.
+    let mut line = Vec::new();
+    let mut horizontal = Vec::new();
+    for [x0, y0, x1, y1] in filter_regions(&src, r as u32) {
+        horizontal.clear();
+        let stride = (x1 - x0) as usize;
+        for y in y0 as i32 - r..y1 as i32 + r {
+            let yy = y.clamp(0, height as i32 - 1) as u32;
+            line.clear();
+            line.extend(
+                (x0 as i32 - r..x1 as i32 + r)
+                    .map(|x| src.pixel(x.clamp(0, width as i32 - 1) as u32, yy)),
+            );
+            for window in line.windows(weights.len()) {
+                let mut sum = [0.0f32; 4];
+                for (px, &weight) in window.iter().zip(&weights) {
+                    let alpha = px[3] as f32 / 255.0;
+                    for c in 0..3 {
+                        sum[c] += px[c] as f32 * alpha * weight;
+                    }
+                    sum[3] += px[3] as f32 * weight;
                 }
-                sum[3] += src[j + 3] as f32 * weight;
+                horizontal.push(sum.map(|v| (v / weight_sum).round().clamp(0.0, 255.0) as u8));
             }
-            for c in 0..4 {
-                tmp[i + c] = (sum[c] / weight_sum).round().clamp(0.0, 255.0) as u8;
+        }
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let start = (y - y0) as usize * stride + (x - x0) as usize;
+                let mut sum = [0.0f32; 4];
+                for (k, &weight) in weights.iter().enumerate() {
+                    let px = horizontal[start + k * stride];
+                    for c in 0..4 {
+                        sum[c] += px[c] as f32 * weight;
+                    }
+                }
+                let alpha = (sum[3] / weight_sum).clamp(0.0, 255.0);
+                let mut out = [0, 0, 0, alpha.round() as u8];
+                if alpha > 0.0 {
+                    for c in 0..3 {
+                        let premultiplied = sum[c] / weight_sum;
+                        out[c] = (premultiplied * 255.0 / alpha).round().clamp(0.0, 255.0) as u8;
+                    }
+                }
+                if out != src.pixel(x, y) {
+                    layer.pixels.set_pixel(x, y, out);
+                }
             }
         }
     }
-    for y in 0..height {
-        for x in 0..width {
-            let i = ((y * width + x) * 4) as usize;
+    layer.pixels.prune_empty_tiles();
+}
 
-            let mut sum = [0.0f32; 4];
-            for (index, k) in (-r..=r).enumerate() {
-                let yy = (y as i32 + k).clamp(0, height as i32 - 1) as u32;
-                let j = ((yy * width + x) * 4) as usize;
-                for c in 0..4 {
-                    sum[c] += tmp[j + c] as f32 * weights[index];
-                }
-            }
-            let alpha = (sum[3] / weight_sum).clamp(0.0, 255.0);
-            layer.pixels[i + 3] = alpha.round() as u8;
-            if alpha > 0.0 {
-                for (c, sum_channel) in sum.iter().take(3).enumerate() {
-                    let premultiplied = sum_channel / weight_sum;
-                    layer.pixels[i + c] =
-                        (premultiplied * 255.0 / alpha).round().clamp(0.0, 255.0) as u8;
-                }
-            } else {
-                layer.pixels[i..i + 3].fill(0);
-            }
-        }
-    }
-    layer.pixels.prune_empty_tiles();
-}
 pub fn sharpen(layer: &mut Layer, width: u32, height: u32, amount: f32) {
+    if (width, height) != (layer.pixels.width, layer.pixels.height) {
+        return;
+    }
     let src = layer.pixels.clone();
-    for y in 1..height.saturating_sub(1) {
-        for x in 1..width.saturating_sub(1) {
-            let i = ((y * width + x) * 4) as usize;
-            for c in 0..3 {
-                let center = src[i + c] as f32;
-                let neighbors = src[i - 4 + c] as f32
-                    + src[i + 4 + c] as f32
-                    + src[i - width as usize * 4 + c] as f32
-                    + src[i + width as usize * 4 + c] as f32;
-                layer.pixels[i + c] = (center + (center * 4. - neighbors) * amount)
-                    .round()
-                    .clamp(0., 255.) as u8;
+    for [x0, y0, x1, y1] in filter_regions(&src, 1) {
+        for y in y0.max(1)..y1.min(height.saturating_sub(1)) {
+            for x in x0.max(1)..x1.min(width.saturating_sub(1)) {
+                let pixel = src.pixel(x, y);
+                if pixel == [0; 4] && amount >= 0.0 {
+                    continue;
+                }
+                let left = src.pixel(x - 1, y);
+                let right = src.pixel(x + 1, y);
+                let up = src.pixel(x, y - 1);
+                let down = src.pixel(x, y + 1);
+                let mut out = pixel;
+                for c in 0..3 {
+                    let center = pixel[c] as f32;
+                    let neighbors =
+                        left[c] as f32 + right[c] as f32 + up[c] as f32 + down[c] as f32;
+                    out[c] = (center + (center * 4. - neighbors) * amount)
+                        .round()
+                        .clamp(0., 255.) as u8;
+                }
+                if out != pixel {
+                    layer.pixels.set_pixel(x, y, out);
+                }
             }
         }
     }
     layer.pixels.prune_empty_tiles();
 }
+
+// Edge tiles can have nonzero padding (for example, after fill_shared).
+// Only the part inside the document participates in an adjustment.
+fn tile_extent(width: u32, height: u32, (tx, ty): (u32, u32)) -> (usize, usize) {
+    let span = |n: u32, tile: u32| {
+        n.saturating_sub(tile.saturating_mul(TILE_SIZE))
+            .min(TILE_SIZE) as usize
+    };
+    (span(width, tx), span(height, ty))
+}
+
+fn adjust_painted_pixels(layer: &mut Layer, mut adjust: impl FnMut(&mut [u8; 4])) {
+    let mut visit = |tile: &mut Arc<Vec<u8>>, (cols, rows): (usize, usize)| {
+        // Do not copy a shared 256 KiB tile if there is nothing to adjust.
+        if Arc::strong_count(tile) > 1 && !tile.chunks_exact(4).any(|px| px[3] != 0) {
+            return;
+        }
+        let (pixels, _) = Arc::make_mut(tile).as_chunks_mut::<4>();
+        for row in pixels.chunks_exact_mut(TILE_SIZE as usize).take(rows) {
+            for pixel in &mut row[..cols] {
+                if pixel[3] != 0 {
+                    adjust(pixel);
+                }
+            }
+        }
+    };
+    let (width, height) = (layer.pixels.width, layer.pixels.height);
+    if width.is_multiple_of(TILE_SIZE) && height.is_multiple_of(TILE_SIZE) {
+        for tile in layer.pixels.tiles.values_mut() {
+            visit(tile, (TILE_SIZE as usize, TILE_SIZE as usize));
+        }
+    } else {
+        for (&key, tile) in &mut layer.pixels.tiles {
+            visit(tile, tile_extent(width, height, key));
+        }
+    }
+    layer.pixels.prune_empty_tiles();
+}
+
+fn apply_rgb_lut(layer: &mut Layer, lut: [u8; 256]) {
+    adjust_painted_pixels(layer, |px| {
+        for channel in &mut px[..3] {
+            *channel = lut[*channel as usize];
+        }
+    });
+}
+
 pub fn auto_levels(layer: &mut Layer) {
     let mut low = [255u8; 3];
     let mut high = [0u8; 3];
-    for px in layer.pixels.chunks_exact(4) {
-        if px[3] == 0 {
-            continue;
-        }
-        for c in 0..3 {
-            low[c] = low[c].min(px[c]);
-            high[c] = high[c].max(px[c]);
+    for (&key, tile) in &layer.pixels.tiles {
+        let (cols, rows) = tile_extent(layer.pixels.width, layer.pixels.height, key);
+        for row in tile.chunks_exact(TILE_SIZE as usize * 4).take(rows) {
+            for px in row[..cols * 4].chunks_exact(4) {
+                if px[3] != 0 {
+                    for c in 0..3 {
+                        low[c] = low[c].min(px[c]);
+                        high[c] = high[c].max(px[c]);
+                    }
+                }
+            }
         }
     }
-    for i in (0..layer.pixels.len()).step_by(4) {
-        if layer.pixels[i + 3] == 0 {
-            continue;
-        }
-        let old = [layer.pixels[i], layer.pixels[i + 1], layer.pixels[i + 2]];
+    adjust_painted_pixels(layer, |px| {
         for c in 0..3 {
             let range = high[c].saturating_sub(low[c]);
-            if range == 0 {
-                continue;
+            if range != 0 {
+                px[c] = ((px[c].saturating_sub(low[c]) as u16 * 255) / range as u16) as u8;
             }
-            layer.pixels[i + c] =
-                ((old[c].saturating_sub(low[c]) as u16 * 255) / range as u16) as u8;
         }
-    }
-    layer.pixels.prune_empty_tiles();
+    });
 }
 pub fn levels(
     layer: &mut Layer,
@@ -3756,30 +3948,22 @@ pub fn levels(
     let gamma = gamma.clamp(0.1, 4.0);
     let out_black = output_black.clamp(0.0, 1.0);
     let out_white = output_white.clamp(out_black, 1.0);
-    for i in (0..layer.pixels.len()).step_by(4) {
-        if layer.pixels[i + 3] == 0 {
-            continue;
-        }
-        for channel in 0..3 {
-            let input = (layer.pixels[i + channel] as f32 / 255.0 - black) / range;
-            let normalized = input.clamp(0.0, 1.0).powf(1.0 / gamma);
-            layer.pixels[i + channel] = ((out_black + normalized * (out_white - out_black)) * 255.0)
-                .round()
-                .clamp(0.0, 255.0) as u8;
-        }
-    }
-    layer.pixels.prune_empty_tiles();
+    let lut = std::array::from_fn(|i| {
+        let input = (i as f32 / 255.0 - black) / range;
+        let normalized = input.clamp(0.0, 1.0).powf(1.0 / gamma);
+        ((out_black + normalized * (out_white - out_black)) * 255.0)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    });
+    apply_rgb_lut(layer, lut);
 }
 pub fn hue_saturation(layer: &mut Layer, hue_degrees: f32, saturation_scale: f32) {
     let shift = hue_degrees.rem_euclid(360.) / 60.;
-    for i in (0..layer.pixels.len()).step_by(4) {
-        if layer.pixels[i + 3] == 0 {
-            continue;
-        }
+    adjust_painted_pixels(layer, |px| {
         let (r, g, b) = (
-            layer.pixels[i] as f32 / 255.,
-            layer.pixels[i + 1] as f32 / 255.,
-            layer.pixels[i + 2] as f32 / 255.,
+            px[0] as f32 / 255.,
+            px[1] as f32 / 255.,
+            px[2] as f32 / 255.,
         );
         let max = r.max(g).max(b);
         let min = r.min(g).min(b);
@@ -3810,11 +3994,10 @@ pub fn hue_saturation(layer: &mut Layer, hue_degrees: f32, saturation_scale: f32
             4 => (x, 0., c),
             _ => (c, 0., x),
         };
-        layer.pixels[i] = ((r1 + m) * 255.).round().clamp(0., 255.) as u8;
-        layer.pixels[i + 1] = ((g1 + m) * 255.).round().clamp(0., 255.) as u8;
-        layer.pixels[i + 2] = ((b1 + m) * 255.).round().clamp(0., 255.) as u8;
-    }
-    layer.pixels.prune_empty_tiles();
+        px[0] = ((r1 + m) * 255.).round().clamp(0., 255.) as u8;
+        px[1] = ((g1 + m) * 255.).round().clamp(0., 255.) as u8;
+        px[2] = ((b1 + m) * 255.).round().clamp(0., 255.) as u8;
+    });
 }
 pub fn color_adjust(
     layer: &mut Layer,
@@ -3824,43 +4007,175 @@ pub fn color_adjust(
     gamma: f32,
 ) {
     let g = gamma.clamp(0.1, 4.0);
-    for i in (0..layer.pixels.len()).step_by(4) {
-        if layer.pixels[i + 3] == 0 {
-            continue;
-        }
-        let mut rgb = [0f32; 3];
-        for (c, channel) in rgb.iter_mut().enumerate() {
-            let v = (layer.pixels[i + c] as f32 / 255.).clamp(0., 1.);
-            let curved = v.powf(1. / g);
-            *channel = ((curved - 0.5) * (1. + contrast.clamp(-0.95, 2.)) + 0.5 + brightness)
-                .clamp(0., 1.);
-        }
+    let saturation = saturation.clamp(0., 3.);
+    let lut: [f32; 256] = std::array::from_fn(|i| {
+        let curved = (i as f32 / 255.).powf(1. / g);
+        ((curved - 0.5) * (1. + contrast.clamp(-0.95, 2.)) + 0.5 + brightness).clamp(0., 1.)
+    });
+    let byte = |v: f32| (v * 255.).round().clamp(0., 255.) as u8;
+    // Neutral saturation usually permits a direct byte lookup. Near a
+    // half-byte boundary, l + (channel - l) can round differently.
+    if saturation == 1.
+        && lut
+            .iter()
+            .all(|&v| byte(v - f32::EPSILON) == byte(v + f32::EPSILON))
+    {
+        apply_rgb_lut(layer, lut.map(byte));
+        return;
+    }
+    // Keep the unrounded channels for the luminance and saturation mix.
+    adjust_painted_pixels(layer, |px| {
+        let rgb = [px[0], px[1], px[2]].map(|v| lut[v as usize]);
         let l = rgb[0] * 0.2126 + rgb[1] * 0.7152 + rgb[2] * 0.0722;
         for (c, channel) in rgb.iter().enumerate() {
-            layer.pixels[i + c] = ((l + (channel - l) * saturation.clamp(0., 3.)) * 255.)
-                .round()
-                .clamp(0., 255.) as u8;
+            px[c] = byte(l + (channel - l) * saturation);
         }
-    }
-    layer.pixels.prune_empty_tiles();
+    });
 }
 /// Apply an RGB tone curve described by five evenly spaced control values.
 /// Applies the smooth tone curve through `points` (see
 /// [`filters::tone_curve_value`]) to the colour of every painted pixel.
 pub fn apply_tone_curve(layer: &mut Layer, points: [f32; 5]) {
-    let lut: Vec<f32> = (0..256)
-        .map(|i| filters::tone_curve_value(points, i as f32 / 255.0))
-        .collect();
-    for i in (0..layer.pixels.len()).step_by(4) {
-        if layer.pixels[i + 3] == 0 {
-            continue;
+    let lut = std::array::from_fn(|i| {
+        (filters::tone_curve_value(points, i as f32 / 255.0) * 255.).round() as u8
+    });
+    apply_rgb_lut(layer, lut);
+}
+
+#[cfg(test)]
+mod sparse_filter_tests {
+    use super::*;
+
+    #[test]
+    fn dense_rows_clip_edge_tiles_and_discard_only_transparent_imports() {
+        let (w, h) = (259u32, 257u32);
+        let mut dense = vec![0; (w * h * 4) as usize];
+        let mut expected = TilePixels::new(w, h);
+        for (x, y) in [(0, 0), (255, 0), (256, 0), (257, 256)] {
+            let px = [x as u8, y as u8, 9, 137];
+            let i = ((y * w + x) * 4) as usize;
+            dense[i..i + 4].copy_from_slice(&px);
+            expected.set_pixel(x, y, px);
         }
-        for channel in 0..3 {
-            let output = lut[layer.pixels[i + channel] as usize];
-            layer.pixels[i + channel] = (output * 255.).round() as u8;
+        let clean = dense.clone();
+        dense[4..8].copy_from_slice(&[255, 255, 255, 0]);
+        let end = dense.len();
+        dense[end - 4..].fill(255);
+        let mut actual = TilePixels::from_dense(w, h, &dense[..end - 1]);
+        assert_eq!(actual.tile_keys(), expected.tile_keys());
+        assert_eq!(actual.to_dense(), clean);
+        actual.set_pixel(1, 0, [99, 88, 77, 0]);
+        assert_eq!(&actual.to_dense()[4..8], &[99, 88, 77, 0]);
+    }
+
+    #[test]
+    fn sparse_adjustments_ignore_padding_and_preserve_hidden_rgb_and_shared_pixels() {
+        let mut layer = Layer::new(1, "edge", 513, 257);
+        layer
+            .pixels
+            .ensure_tile_filled(512, 256, [245, 250, 255, 255]);
+        layer.pixels.set_pixel(512, 256, [90, 10, 77, 1]);
+        layer.pixels.set_pixel(2, 1, [50, 60, 77, 128]);
+        layer.pixels.set_pixel(1, 1, [3, 7, 11, 0]);
+        layer.pixels.set_pixel(345, 1, [3, 7, 11, 0]);
+        let original = layer.pixels.clone();
+        auto_levels(&mut layer);
+        assert_eq!(layer.pixels.pixel(2, 1), [0, 255, 77, 128]);
+        assert_eq!(layer.pixels.pixel(512, 256), [255, 0, 77, 1]);
+        hue_saturation(&mut layer, 120., 1.);
+        assert_eq!(layer.pixels.pixel(2, 1), [77, 0, 255, 128]);
+        let curve = [0.1, 0.3, 0.8, 0.4, 0.2];
+        let tone = |v: u8| (filters::tone_curve_value(curve, v as f32 / 255.) * 255.).round() as u8;
+        apply_tone_curve(&mut layer, curve);
+        assert_eq!(
+            layer.pixels.pixel(2, 1),
+            [tone(77), tone(0), tone(255), 128]
+        );
+        assert_eq!(layer.pixels.pixel(1, 1), [3, 7, 11, 0]);
+        assert_eq!(original.pixel(2, 1), [50, 60, 77, 128]);
+        assert_eq!(layer.pixels.tile_keys(), original.tile_keys());
+        assert!(Arc::ptr_eq(
+            &original.tiles[&(1, 0)],
+            &layer.pixels.tiles[&(1, 0)]
+        ));
+        assert_eq!(
+            &layer.pixels.tile_data(2, 1).unwrap()[4..8],
+            &[245, 250, 255, 255]
+        );
+    }
+
+    #[test]
+    fn lookup_tables_match_the_scalar_formulas_at_every_byte_value() {
+        let mut original = Layer::new(1, "ramp", 256, 256);
+        for x in 0..256 {
+            original
+                .pixels
+                .set_pixel(x, 0, [x as u8, (255 - x) as u8, (x * 73) as u8, 128]);
+        }
+        let mut layer = original.clone();
+        levels(&mut layer, 0.1, 0.9, 1.6, 0.05, 0.95);
+        for x in 0..256 {
+            let mut expected = original.pixels.pixel(x, 0);
+            for c in &mut expected[..3] {
+                let input = (*c as f32 / 255. - 0.1) / (0.9 - 0.1);
+                let normalized = input.clamp(0., 1.).powf(1. / 1.6);
+                *c = ((0.05 + normalized * (0.95 - 0.05)) * 255.).round() as u8;
+            }
+            assert_eq!(layer.pixels.pixel(x, 0), expected);
+        }
+        for (brightness, contrast, saturation, gamma) in [
+            (0.13, 0.31, 1.35, 1.8),
+            (0., 0., 1., 1.),
+            (0.1, 0., 1., 1.),
+            (-0.12, 0.14, 0., 0.62),
+        ] {
+            let mut layer = original.clone();
+            color_adjust(&mut layer, brightness, contrast, saturation, gamma);
+            for x in 0..256 {
+                let [r, g, b, a] = original.pixels.pixel(x, 0);
+                let rgb = [r, g, b].map(|c| {
+                    let v = (c as f32 / 255.).powf(1. / gamma);
+                    ((v - 0.5) * (1. + contrast) + 0.5 + brightness).clamp(0., 1.)
+                });
+                let l = rgb[0] * 0.2126 + rgb[1] * 0.7152 + rgb[2] * 0.0722;
+                let [r, g, b] =
+                    rgb.map(|v| ((l + (v - l) * saturation) * 255.).round().clamp(0., 255.) as u8);
+                assert_eq!(layer.pixels.pixel(x, 0), [r, g, b, a]);
+            }
         }
     }
-    layer.pixels.prune_empty_tiles();
+
+    #[test]
+    fn blur_crosses_tile_seams_without_visiting_or_allocating_blank_gaps() {
+        let mut layer = Layer::new(1, "sparse", 4096, 4096);
+        gaussian_blur(&mut layer, 4096, 4096, 3);
+        assert!(!layer.pixels.has_allocated_tiles());
+        let paint = [245, 100, 40, 255];
+        layer.pixels.set_pixel(511, 511, paint);
+        layer.pixels.set_pixel(3900, 3900, paint);
+        let work: u32 = filter_regions(&layer.pixels, 3)
+            .map(|[x, y, right, bottom]| (right - x) * (bottom - y))
+            .sum();
+        assert!(work <= 2 * (TILE_SIZE + 6).pow(2));
+        let mut sharp = layer.clone();
+        sharpen(&mut sharp, 4096, 4096, 0.5);
+        assert_eq!(sharp.pixels.tile_keys(), layer.pixels.tile_keys());
+        assert_eq!(sharp.pixels.pixel(511, 511), [255, 255, 120, 255]);
+        gaussian_blur(&mut layer, 4096, 4096, 3);
+        assert_eq!(
+            layer.pixels.tile_keys(),
+            [(1, 1), (1, 2), (2, 1), (2, 2), (15, 15)]
+        );
+        assert!(layer.pixels.pixel(512, 512)[3] > 0);
+        for y in 0..9 {
+            for x in 0..9 {
+                assert_eq!(
+                    layer.pixels.pixel(507 + x, 507 + y),
+                    layer.pixels.pixel(3896 + x, 3896 + y)
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3999,6 +4314,106 @@ mod guide_history_tests {
         history.undo_document(&mut doc);
         assert_eq!(history.state_token(), saved);
         assert!(!history.is_dirty());
+    }
+
+    #[test]
+    fn history_size_counts_payloads_without_depending_on_postcard_encoding() {
+        let mut layer = Layer::new(1, "layer", 512, 256);
+        layer.pixels.fill_shared([7, 22, 133, 255]);
+        layer.mask = Some(layer.pixels.clone());
+        let insert = History::entry_size(&HistoryEntry::Insert {
+            index: 0,
+            layer: layer.clone(),
+        });
+        // Variable-length IDs and indices change the serialized length only.
+        layer.id = u64::MAX;
+        let delete = History::entry_size(&HistoryEntry::Delete {
+            index: usize::MAX,
+            layer: layer.clone(),
+        });
+        assert_eq!(insert, delete);
+        assert!(insert >= 4 * TILE_BYTES);
+        let overhead = size_of::<HistoryEntry>();
+        let mask = HistoryEntry::Mask {
+            id: layer.id,
+            before: layer.mask.clone(),
+            after: layer.mask.clone(),
+        };
+        assert_eq!(History::entry_size(&mask) + layer.name.len(), insert);
+
+        let stroke = VectorStroke {
+            points: vec![
+                VectorPoint {
+                    x: 1.,
+                    y: 2.,
+                    width: 3.
+                };
+                13
+            ],
+            anchors: vec![VectorAnchor {
+                x: 1.,
+                y: 2.,
+                width: 3.,
+                in_x: 0.,
+                in_y: 0.,
+                out_x: 1.,
+                out_y: 0.,
+                corner: false,
+            }],
+            color: [42; 4],
+            hardness: 1.,
+        };
+        let vectors =
+            size_of::<VectorStroke>() + 13 * size_of::<VectorPoint>() + size_of::<VectorAnchor>();
+        layer.vector = Some(vec![stroke]);
+        let vector = HistoryEntry::Vector {
+            id: 3,
+            start: 0,
+            before: None,
+            after: layer.vector.clone(),
+        };
+        assert_eq!(History::entry_size(&vector), overhead + vectors);
+
+        let doc = Document::new(512, 256);
+        let state = HistoryEntry::DocumentState {
+            width: doc.width,
+            height: doc.height,
+            dpi: doc.dpi,
+            layers: vec![layer],
+            guide: GuideImage::fit_to_canvas(2, 1, vec![128; 8], &doc),
+        };
+        assert_eq!(
+            History::entry_size(&state),
+            insert + size_of::<Layer>() + vectors + 8
+        );
+        let metadata = HistoryEntry::Metadata {
+            key: "key".into(),
+            before: Some("old".into()),
+            after: Some("new".into()),
+        };
+        assert_eq!(History::entry_size(&metadata), overhead + 9);
+    }
+
+    #[test]
+    fn history_accounts_for_the_cached_size_of_each_inverse_snapshot() {
+        let mut doc = Document::new(256, 256);
+        let mut history = History::default();
+        history.begin();
+        history.record_tile(&doc.layers[0], 0, 0);
+        doc.layers[0].pixels.set_pixel(0, 0, [127; 4]);
+        history.commit();
+        let absent = history.undo[0].size_bytes;
+        assert_eq!(history.undo_bytes, absent);
+        assert!(absent < TILE_BYTES);
+        for _ in 0..2 {
+            history.undo_document(&mut doc);
+            assert_eq!(history.undo_bytes, 0);
+            assert_eq!(history.redo_bytes, history.redo[0].size_bytes);
+            assert_eq!(history.redo_bytes, absent + TILE_BYTES);
+            history.redo_document(&mut doc);
+            assert_eq!(history.redo_bytes, 0);
+            assert_eq!(history.undo_bytes, absent);
+        }
     }
 
     #[test]

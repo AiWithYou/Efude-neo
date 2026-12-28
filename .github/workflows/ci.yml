@@ -41,14 +41,20 @@ jobs:
   windows:
     needs: checks
     runs-on: windows-latest
+    env:
+      PACKAGE_WINDOWS: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch' }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.95.0
         with:
           components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@cargo-deny
       - uses: taiki-e/install-action@cargo-about
-      - run: cargo install cargo-wix --locked --version 0.3.9
+      - uses: taiki-e/install-action@v2
+        if: env.PACKAGE_WINDOWS == 'true'
+        with:
+          tool: cargo-wix@0.3.9
       - run: cargo fmt --all -- --check
       - name: Check crate dependency direction
         shell: pwsh
@@ -77,12 +83,21 @@ jobs:
           }
       - run: cargo clippy --workspace --all-targets -- -D warnings -A clippy::doc_markdown -A clippy::uninlined_format_args -A clippy::type_complexity
       - run: cargo deny check
-      - run: cargo test --workspace
+      - name: Run workspace tests
+        shell: pwsh
+        run: |
+          # Other UI tests also write to the Windows clipboard. Keep the one
+          # that checks the pasted pixel count separate from those writes.
+          $pasteTest = 'tool_tests::copy_and_paste_places_a_copy_where_clicked'
+          cargo test --workspace -- --skip $pasteTest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --workspace --lib -- --exact $pasteTest
       - name: Generate third-party notices
         shell: bash
         run: cargo about generate about.hbs > THIRD_PARTY_NOTICES.txt
-      - run: cargo build --workspace --release
+      - run: cargo build -p efude-app --release --locked
       - name: Record where this build's source code is
+        if: env.PACKAGE_WINDOWS == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -115,6 +130,7 @@ jobs:
           } > SOURCE.txt
           cat SOURCE.txt
       - name: Build Windows MSI installer
+        if: env.PACKAGE_WINDOWS == 'true'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Path "target/wix" -Force | Out-Null
@@ -152,6 +168,7 @@ jobs:
             Remove-Item -LiteralPath $certificatePath -Force -ErrorAction SilentlyContinue
           }
       - name: Package portable Windows build
+        if: env.PACKAGE_WINDOWS == 'true'
         shell: pwsh
         run: |
           $packageDir = Join-Path $env:RUNNER_TEMP "Efude-portable"
@@ -163,6 +180,7 @@ jobs:
           Copy-Item "SOURCE.txt" $packageDir
           Compress-Archive -Path (Join-Path $packageDir "*") -DestinationPath "Efude-portable.zip" -Force
       - uses: actions/upload-artifact@v4
+        if: env.PACKAGE_WINDOWS == 'true'
         with:
           name: efude-windows-build
           path: |

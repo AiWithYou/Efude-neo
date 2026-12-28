@@ -3,8 +3,132 @@
 //! The canvas view: drawing, input on the canvas and overlays.
 
 use super::*;
+use std::sync::Arc;
+
+type VisibleRange = (std::ops::Range<usize>, std::ops::Range<usize>);
+type OutlineRuns = Arc<Vec<(Vec2, Vec2)>>;
+
+#[derive(Clone, PartialEq, Eq)]
+struct OutlineKey {
+    document_id: u64,
+    selection_revision: u64,
+    size: (usize, usize),
+    visible: VisibleRange,
+    step: usize,
+}
+
+#[derive(Clone)]
+struct CachedOutline {
+    key: OutlineKey,
+    runs: OutlineRuns,
+}
+
+fn outline_cache_id() -> egui::Id {
+    egui::Id::new("efude-selection-outline")
+}
+
+impl GpuCanvasSurface {
+    /// wgpu 24 passes the texture's storage usage to single-mip DX12 views,
+    /// even when their descriptor restricts usage. An sRGB UAV loses the
+    /// device. Only sample sRGB across multiple mips, and let the first full
+    /// composite write every tile (including empty ones) instead of clearing.
+    fn new_dx12(
+        state: &eframe::egui_wgpu::RenderState,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, wgpu::Error> {
+        let device = &state.device;
+        let levels = canvas_mip_levels(width, height);
+        device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("efude-dx12-canvas"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: levels.max(2),
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[wgpu::TextureFormat::Rgba8UnormSrgb],
+        });
+        let storage_view = texture.create_view(&wgpu::TextureViewDescriptor {
+            mip_level_count: Some(1),
+            usage: Some(wgpu::TextureUsages::STORAGE_BINDING),
+            ..Default::default()
+        });
+        let sample_view = texture.create_view(&wgpu::TextureViewDescriptor {
+            format: Some(wgpu::TextureFormat::Rgba8UnormSrgb),
+            usage: Some(wgpu::TextureUsages::TEXTURE_BINDING),
+            ..Default::default()
+        });
+        let mut renderer = state.renderer.write();
+        let texture_id = renderer.register_native_texture_with_sampler_options(
+            device,
+            &sample_view,
+            wgpu::SamplerDescriptor {
+                mag_filter: wgpu::FilterMode::Nearest,
+                min_filter: wgpu::FilterMode::Linear,
+                mipmap_filter: wgpu::FilterMode::Linear,
+                // The extra level on small canvases is only for view creation.
+                lod_max_clamp: (levels - 1) as f32,
+                ..Default::default()
+            },
+        );
+        if let Some(error) = pollster::block_on(device.pop_error_scope()) {
+            renderer.free_texture(&texture_id);
+            return Err(error);
+        }
+        Ok(Self {
+            texture,
+            storage_view,
+            texture_id,
+            width,
+            height,
+        })
+    }
+}
 
 impl EfudeApp {
+    fn outline_runs(&self, ctx: &egui::Context, visible: VisibleRange, step: usize) -> OutlineRuns {
+        let key = OutlineKey {
+            document_id: self.history.document_id(),
+            selection_revision: self.history.selection_revision(),
+            size: (self.doc.width as usize, self.doc.height as usize),
+            visible,
+            step,
+        };
+        // Selection brush, shape and move gestures can mutate the mask in
+        // place before the resulting change reaches history.
+        let live = self.selection_before_gesture.is_some();
+        if !live
+            && let Some(cached) = ctx.data(|d| d.get_temp::<CachedOutline>(outline_cache_id()))
+            && cached.key == key
+        {
+            return cached.runs;
+        }
+        let runs = Arc::new(selection_outline(
+            &self.selection.mask,
+            key.size,
+            key.visible.clone(),
+            step,
+        ));
+        if !live {
+            ctx.data_mut(|d| {
+                d.insert_temp(
+                    outline_cache_id(),
+                    CachedOutline {
+                        key,
+                        runs: runs.clone(),
+                    },
+                )
+            });
+        }
+        runs
+    }
+
     fn canvas_contains_screen_position(&self, pos: Pos2, rect: Rect, scale: f32) -> bool {
         let point = self.document_position_unsnapped(pos, rect, scale);
         (0.0..=self.doc.width as f32).contains(&point.x)
@@ -784,6 +908,51 @@ impl EfudeApp {
         }
         false
     }
+
+    /// Both panes display the same upright, mipmapped composite. Whichever
+    /// pane is drawn first must refresh it, including on same-size tab swaps.
+    pub(super) fn gpu_canvas_texture(&mut self) -> Option<egui::TextureId> {
+        if self.gpu_canvas_disabled || self.gpu_dab_pipeline.is_none() {
+            return None;
+        }
+        let (width, height) = (self.doc.width, self.doc.height);
+        let needs_surface = self
+            .gpu_canvas_surface
+            .as_ref()
+            .is_none_or(|surface| surface.width != width || surface.height != height);
+        if needs_surface
+            && let Some(state) = &self.gpu_render_state
+            && state.adapter.get_info().backend == wgpu::Backend::Dx12
+        {
+            if let Some(old) = self.gpu_canvas_surface.take() {
+                state.renderer.write().free_texture(&old.texture_id);
+            }
+            // A single pixel cannot have a second mip. Use the CPU preview
+            // for this document without disabling GPU display for the next.
+            if width.max(height) == 1 {
+                return None;
+            }
+            match GpuCanvasSurface::new_dx12(state, width, height) {
+                Ok(surface) => self.gpu_canvas_surface = Some(surface),
+                Err(error) => {
+                    eprintln!("efude: DX12 canvas surface: {error}");
+                    self.disable_gpu_canvas();
+                    self.canvas_texture_dirty = true;
+                    return None;
+                }
+            }
+        }
+        let full_refresh = self.canvas_texture_dirty || needs_surface;
+        if (full_refresh || !self.dirty_canvas_tiles.is_empty())
+            && !self.update_gpu_canvas_surface(full_refresh)
+        {
+            return None;
+        }
+        self.gpu_canvas_surface
+            .as_ref()
+            .map(|surface| surface.texture_id)
+    }
+
     /// Draws the canvas into `ui` and handles pointer input on it.
     pub(crate) fn canvas_view(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.painter().rect_filled(
@@ -889,7 +1058,6 @@ impl EfudeApp {
         self.absorb_history_tile_changes();
         // The composite is always stored upright; rotation and flips are
         // applied when it is drawn (see `canvas_quad`).
-        let mut gpu_canvas_active = false;
         let viewport_texture = self.needs_viewport_texture(ctx);
         let visible_region = if viewport_texture {
             self.preview_region(
@@ -906,19 +1074,11 @@ impl EfudeApp {
             self.canvas_texture_dirty = true;
         }
         self.canvas_region = visible_region;
-        if !viewport_texture && self.gpu_dab_pipeline.is_some() && !self.gpu_canvas_disabled {
-            // The GPU display has its own texture; only changed tiles are
-            // recomposited unless everything must be redrawn.
-            let surface_missing = self.gpu_canvas_surface.as_ref().is_none_or(|surface| {
-                surface.width != self.doc.width || surface.height != self.doc.height
-            });
-            if self.canvas_texture_dirty || surface_missing || !self.dirty_canvas_tiles.is_empty() {
-                let full_refresh = self.canvas_texture_dirty || surface_missing;
-                gpu_canvas_active = self.update_gpu_canvas_surface(full_refresh);
-            } else {
-                gpu_canvas_active = self.gpu_canvas_surface.is_some();
-            }
-        }
+        let gpu_texture = if viewport_texture {
+            None
+        } else {
+            self.gpu_canvas_texture()
+        };
         if viewport_texture {
             if let Some(region) = visible_region
                 && (self.canvas_texture_dirty
@@ -935,7 +1095,8 @@ impl EfudeApp {
                 self.canvas_texture_dirty = false;
                 self.dirty_canvas_tiles.clear();
             }
-        } else if !gpu_canvas_active && (self.canvas_texture_dirty || self.canvas_texture.is_none())
+        } else if gpu_texture.is_none()
+            && (self.canvas_texture_dirty || self.canvas_texture.is_none())
         {
             let pixels = efude_canvas::composite_display(&self.doc, self.display_checker());
             let image = egui::ColorImage::from_rgba_unmultiplied(
@@ -958,7 +1119,7 @@ impl EfudeApp {
             }
             self.dirty_canvas_tiles.clear();
             self.canvas_texture_dirty = false;
-        } else if !gpu_canvas_active && !self.dirty_canvas_tiles.is_empty() {
+        } else if gpu_texture.is_none() && !self.dirty_canvas_tiles.is_empty() {
             let mut tiles = self.dirty_canvas_tiles.drain().collect::<Vec<_>>();
             tiles.sort_unstable();
             let updates = tiles
@@ -1016,16 +1177,14 @@ impl EfudeApp {
             corners,
             Color32::WHITE,
         ));
-        let reduced = if gpu_canvas_active || viewport_texture {
+        let reduced = if gpu_texture.is_some() || viewport_texture {
             None
         } else {
             self.cpu_mips.texture_for(ctx, scale * pixels_per_point)
         };
-        let picture = match (&self.gpu_canvas_surface, &self.canvas_texture) {
-            (Some(surface), _) if gpu_canvas_active => Some(surface.texture_id),
-            (_, Some(texture)) => Some(reduced.unwrap_or(texture.id())),
-            _ => None,
-        };
+        let picture = gpu_texture
+            .or(reduced)
+            .or_else(|| self.canvas_texture.as_ref().map(|t| t.id()));
         if let Some(texture) = picture {
             if let Some(region) = visible_region {
                 let r = region.rect;
@@ -1360,12 +1519,7 @@ impl EfudeApp {
             // Marching ants: the outline in black and white dashes that
             // crawl, visible on any colour.
             let step = (1.0 / scale.max(0.02)).ceil().clamp(1.0, 64.0) as usize;
-            let runs = selection_outline(
-                &self.selection.mask,
-                (self.doc.width as usize, self.doc.height as usize),
-                (visible_x.clone(), visible_y.clone()),
-                step,
-            );
+            let runs = self.outline_runs(ctx, (visible_x, visible_y), step);
             let phase = if self.drawing_display.animate_selection {
                 ctx.request_repaint_after(std::time::Duration::from_millis(120));
                 (ctx.input(|input| input.time) as f32 * 12.0) % 8.0
@@ -1375,7 +1529,7 @@ impl EfudeApp {
             let white = Stroke::new(1.0, Color32::WHITE);
             let black = Stroke::new(1.0, Color32::from_gray(10));
             let mut shapes = Vec::with_capacity(runs.len() * 3);
-            for (a, b) in runs {
+            for &(a, b) in runs.iter() {
                 let path = [to_screen(a), to_screen(b)];
                 shapes.push(egui::Shape::line_segment(path, white));
                 let along = (a.x + a.y) * scale;
@@ -1388,6 +1542,8 @@ impl EfudeApp {
                 ));
             }
             painter.extend(shapes);
+        } else {
+            ctx.data_mut(|d| d.remove::<CachedOutline>(outline_cache_id()));
         }
         self.paint_comic_overlay(&painter, &to_screen);
         self.paint_finishing_check(&painter, &to_screen);
@@ -1701,7 +1857,7 @@ pub(super) fn canvas_quad(
 pub(crate) fn selection_outline(
     mask: &[u8],
     (width, height): (usize, usize),
-    (visible_x, visible_y): (std::ops::Range<usize>, std::ops::Range<usize>),
+    (visible_x, visible_y): VisibleRange,
     step: usize,
 ) -> Vec<(Vec2, Vec2)> {
     let step = step.max(1);
@@ -1778,4 +1934,65 @@ pub(crate) fn selection_outline(
         x += s;
     }
     runs
+}
+
+#[cfg(test)]
+mod outline_tests {
+    use super::*;
+
+    #[test]
+    fn cached_runs_follow_view_geometry_and_document_but_not_animation() {
+        let ctx = egui::Context::default();
+        let mut app = EfudeApp::default();
+        app.doc = Document::new(12, 8);
+        app.selection.rectangle(12, 8, (1, 1), (5, 5));
+        let full = (0..12, 0..8);
+        let first = app.outline_runs(&ctx, full.clone(), 1);
+        app.drawing_display.animate_selection = !app.drawing_display.animate_selection;
+        assert!(Arc::ptr_eq(
+            &first,
+            &app.outline_runs(&ctx, full.clone(), 1)
+        ));
+        for (view, step) in [((3..12, 0..8), 1), ((0..12, 3..8), 1), (full.clone(), 2)] {
+            let before = app.outline_runs(&ctx, full.clone(), 1);
+            let changed = app.outline_runs(&ctx, view.clone(), step);
+            assert!(!Arc::ptr_eq(&before, &changed));
+            assert_eq!(
+                *changed,
+                selection_outline(&app.selection.mask, (12, 8), view, step)
+            );
+        }
+        let before = app.outline_runs(&ctx, full.clone(), 1);
+        app.history = History::default();
+        let other_tab = app.outline_runs(&ctx, full.clone(), 1);
+        assert!(!Arc::ptr_eq(&before, &other_tab));
+        app.doc.width = 13;
+        assert!(!Arc::ptr_eq(&other_tab, &app.outline_runs(&ctx, full, 1)));
+    }
+
+    #[test]
+    fn live_edits_and_selection_only_undo_redo_invalidate_runs() {
+        let ctx = egui::Context::default();
+        let mut app = EfudeApp::default();
+        app.doc = Document::new(8, 8);
+        app.selection.rectangle(8, 8, (1, 1), (2, 2));
+        let outline = |app: &EfudeApp| app.outline_runs(&ctx, (0..8, 0..8), 1);
+        let initial = outline(&app);
+        let token = app.history.state_token();
+        app.begin_selection_operation(egui::Modifiers::NONE);
+        app.selection.mask[0] = 255;
+        let live = outline(&app);
+        assert_ne!(initial, live);
+        app.selection.mask[7] = 255;
+        assert_ne!(live, outline(&app));
+        app.finish_selection_operation();
+        let committed = outline(&app);
+        assert_ne!(initial, committed);
+        assert!(Arc::ptr_eq(&committed, &outline(&app)));
+        app.undo();
+        assert_eq!(initial, outline(&app));
+        app.redo();
+        assert_eq!(committed, outline(&app));
+        assert_eq!(app.history.state_token(), token);
+    }
 }
